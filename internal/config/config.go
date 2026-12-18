@@ -79,6 +79,10 @@ type Config struct {
 	// KVStore configures the local bbolt key-value store.
 	KVStore KVStoreConfig `yaml:"kv-store" json:"kv-store"`
 
+	// Tenant configures multi-tenant Clerk authentication, user/workspace API keys,
+	// user-specific limits, and per-user subscription scaffolding.
+	Tenant TenantConfig `yaml:"tenant" json:"tenant"`
+
 	// CommercialMode disables high-overhead request logging and HTTP middleware features to minimize per-request memory usage.
 	CommercialMode bool `yaml:"commercial-mode" json:"commercial-mode"`
 

@@ -1,0 +1,401 @@
+package tenant
+
+import (
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rsa"
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"math/big"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+)
+
+const (
+	defaultJWKSCacheTTL   = 15 * time.Minute
+	defaultJWKSFetchLimit = 10 * time.Second
+	defaultClockSkew      = 30 * time.Second
+)
+
+// ClerkClaims holds the verified claims extracted from a Clerk session JWT.
+type ClerkClaims struct {
+	Subject         string `json:"sub"`
+	Issuer          string `json:"iss"`
+	ExpiresAt       int64  `json:"exp"`
+	NotBefore       int64  `json:"nbf"`
+	IssuedAt        int64  `json:"iat"`
+	AuthorizedParty string `json:"azp"`
+	Email           string `json:"email"`
+	OrgID           string `json:"org_id"`
+	OrgRole         string `json:"org_role"`
+	Role            string `json:"role"`
+	SessionID       string `json:"sid"`
+}
+
+// ClerkVerifier verifies Clerk session JWTs against Clerk's JWKS endpoint.
+type ClerkVerifier struct {
+	jwksURL           string
+	issuer            string
+	authorizedParties map[string]struct{}
+	adminRoles        map[string]struct{}
+	adminUserIDs      map[string]struct{}
+
+	httpClient *http.Client
+	nowFunc    func() time.Time
+	cacheTTL   time.Duration
+
+	mu        sync.RWMutex
+	keys      map[string]crypto.PublicKey
+	fetchedAt time.Time
+}
+
+// NewClerkVerifier constructs a ClerkVerifier from TenantClerkConfig.
+// Returns nil if neither JWKS URL nor Issuer is configured.
+func NewClerkVerifier(cfg config.TenantClerkConfig, extraAdminUserIDs []string, httpClient *http.Client) *ClerkVerifier {
+	issuer := strings.TrimRight(strings.TrimSpace(cfg.Issuer), "/")
+	jwksURL := strings.TrimSpace(cfg.JWKSURL)
+	if jwksURL == "" && issuer != "" {
+		jwksURL = issuer + "/.well-known/jwks.json"
+	}
+	if jwksURL == "" {
+		return nil
+	}
+
+	azpSet := make(map[string]struct{}, len(cfg.AuthorizedParties))
+	for _, azp := range cfg.AuthorizedParties {
+		if trimmed := strings.TrimSpace(azp); trimmed != "" {
+			azpSet[trimmed] = struct{}{}
+		}
+	}
+
+	roles := cfg.AdminRoles
+	if len(roles) == 0 {
+		roles = []string{"org:admin", "admin"}
+	}
+	roleSet := make(map[string]struct{}, len(roles))
+	for _, r := range roles {
+		if trimmed := strings.ToLower(strings.TrimSpace(r)); trimmed != "" {
+			roleSet[trimmed] = struct{}{}
+		}
+	}
+
+	adminUsers := make(map[string]struct{}, len(cfg.AdminUserIDs)+len(extraAdminUserIDs))
+	for _, id := range cfg.AdminUserIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			adminUsers[trimmed] = struct{}{}
+		}
+	}
+	for _, id := range extraAdminUserIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			adminUsers[trimmed] = struct{}{}
+		}
+	}
+
+	if httpClient == nil {
+		// Timeout is permitted here because JWKS fetch is part of credential/auth acquisition.
+		httpClient = &http.Client{Timeout: defaultJWKSFetchLimit}
+	}
+
+	return &ClerkVerifier{
+		jwksURL:           jwksURL,
+		issuer:            issuer,
+		authorizedParties: azpSet,
+		adminRoles:        roleSet,
+		adminUserIDs:      adminUsers,
+		httpClient:        httpClient,
+		nowFunc:           time.Now,
+		cacheTTL:          defaultJWKSCacheTTL,
+		keys:              make(map[string]crypto.PublicKey),
+	}
+}
+
+// SetNowFunc overrides the clock used for JWT and JWKS cache expiration checks (for tests).
+func (v *ClerkVerifier) SetNowFunc(fn func() time.Time) {
+	if v != nil && fn != nil {
+		v.nowFunc = fn
+	}
+}
+
+// IsAdmin reports whether the verified Clerk claims grant workspace admin privileges.
+func (v *ClerkVerifier) IsAdmin(claims *ClerkClaims) bool {
+	if v == nil || claims == nil {
+		return false
+	}
+	if _, ok := v.adminUserIDs[strings.TrimSpace(claims.Subject)]; ok {
+		return true
+	}
+	if role := strings.ToLower(strings.TrimSpace(claims.OrgRole)); role != "" {
+		if _, ok := v.adminRoles[role]; ok {
+			return true
+		}
+	}
+	if role := strings.ToLower(strings.TrimSpace(claims.Role)); role != "" {
+		if _, ok := v.adminRoles[role]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+type jwtHeader struct {
+	Alg string `json:"alg"`
+	Kid string `json:"kid"`
+	Typ string `json:"typ"`
+}
+
+// VerifyToken validates a Clerk JWT signature and standard claims.
+func (v *ClerkVerifier) VerifyToken(ctx context.Context, rawToken string) (*ClerkClaims, error) {
+	if v == nil {
+		return nil, ErrClerkNotConfiged
+	}
+	token := strings.TrimSpace(rawToken)
+	if token == "" {
+		return nil, fmt.Errorf("%w: empty token", ErrClerkUnverified)
+	}
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return nil, fmt.Errorf("%w: malformed jwt", ErrClerkUnverified)
+	}
+
+	headerBytes, errHeader := base64.RawURLEncoding.DecodeString(parts[0])
+	if errHeader != nil {
+		return nil, fmt.Errorf("%w: invalid jwt header encoding", ErrClerkUnverified)
+	}
+	var hdr jwtHeader
+	if errUnmarshalHdr := json.Unmarshal(headerBytes, &hdr); errUnmarshalHdr != nil {
+		return nil, fmt.Errorf("%w: invalid jwt header json", ErrClerkUnverified)
+	}
+	if hdr.Alg != "RS256" && hdr.Alg != "ES256" {
+		return nil, fmt.Errorf("%w: unsupported jwt alg %q", ErrClerkUnverified, hdr.Alg)
+	}
+
+	payloadBytes, errPayload := base64.RawURLEncoding.DecodeString(parts[1])
+	if errPayload != nil {
+		return nil, fmt.Errorf("%w: invalid jwt payload encoding", ErrClerkUnverified)
+	}
+	sigBytes, errSig := base64.RawURLEncoding.DecodeString(parts[2])
+	if errSig != nil {
+		return nil, fmt.Errorf("%w: invalid jwt signature encoding", ErrClerkUnverified)
+	}
+
+	pubKey, errKey := v.getPublicKey(ctx, hdr.Kid)
+	if errKey != nil {
+		return nil, fmt.Errorf("%w: %v", ErrClerkUnverified, errKey)
+	}
+
+	signingInput := []byte(parts[0] + "." + parts[1])
+	if errVerify := verifyJWTSignature(hdr.Alg, pubKey, signingInput, sigBytes); errVerify != nil {
+		return nil, fmt.Errorf("%w: %v", ErrClerkUnverified, errVerify)
+	}
+
+	var claims ClerkClaims
+	if errClaims := json.Unmarshal(payloadBytes, &claims); errClaims != nil {
+		return nil, fmt.Errorf("%w: invalid jwt claims json", ErrClerkUnverified)
+	}
+	if strings.TrimSpace(claims.Subject) == "" {
+		return nil, fmt.Errorf("%w: missing sub claim", ErrClerkUnverified)
+	}
+
+	now := v.nowFunc().UTC()
+	if claims.ExpiresAt > 0 && now.After(time.Unix(claims.ExpiresAt, 0).Add(defaultClockSkew)) {
+		return nil, fmt.Errorf("%w: token expired", ErrClerkUnverified)
+	}
+	if claims.NotBefore > 0 && now.Before(time.Unix(claims.NotBefore, 0).Add(-defaultClockSkew)) {
+		return nil, fmt.Errorf("%w: token not yet valid", ErrClerkUnverified)
+	}
+	if v.issuer != "" && strings.TrimRight(strings.TrimSpace(claims.Issuer), "/") != v.issuer {
+		return nil, fmt.Errorf("%w: issuer mismatch", ErrClerkUnverified)
+	}
+	if len(v.authorizedParties) > 0 {
+		if _, ok := v.authorizedParties[strings.TrimSpace(claims.AuthorizedParty)]; !ok {
+			return nil, fmt.Errorf("%w: authorized party mismatch", ErrClerkUnverified)
+		}
+	}
+
+	return &claims, nil
+}
+
+func verifyJWTSignature(alg string, pubKey crypto.PublicKey, signingInput, sigBytes []byte) error {
+	digest := sha256.Sum256(signingInput)
+	switch alg {
+	case "RS256":
+		rsaPub, ok := pubKey.(*rsa.PublicKey)
+		if !ok {
+			return fmt.Errorf("expected RSA public key for RS256")
+		}
+		return rsa.VerifyPKCS1v15(rsaPub, crypto.SHA256, digest[:], sigBytes)
+	case "ES256":
+		ecPub, ok := pubKey.(*ecdsa.PublicKey)
+		if !ok {
+			return fmt.Errorf("expected ECDSA public key for ES256")
+		}
+		if len(sigBytes) != 64 {
+			return fmt.Errorf("invalid ES256 signature length")
+		}
+		r := new(big.Int).SetBytes(sigBytes[:32])
+		s := new(big.Int).SetBytes(sigBytes[32:])
+		if !ecdsa.Verify(ecPub, digest[:], r, s) {
+			return fmt.Errorf("invalid ES256 signature")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported algorithm %q", alg)
+	}
+}
+
+func (v *ClerkVerifier) getPublicKey(ctx context.Context, kid string) (crypto.PublicKey, error) {
+	now := v.nowFunc()
+	v.mu.RLock()
+	cacheValid := !v.fetchedAt.IsZero() && now.Sub(v.fetchedAt) < v.cacheTTL
+	key, exists := v.lookupKeyLocked(kid)
+	v.mu.RUnlock()
+	if cacheValid && exists {
+		return key, nil
+	}
+
+	if errRefresh := v.refreshJWKS(ctx); errRefresh != nil {
+		// Fall back to cached key if present when refresh fails.
+		if exists {
+			return key, nil
+		}
+		return nil, errRefresh
+	}
+
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	key, exists = v.lookupKeyLocked(kid)
+	if !exists {
+		return nil, fmt.Errorf("signing key %q not found in JWKS", kid)
+	}
+	return key, nil
+}
+
+func (v *ClerkVerifier) lookupKeyLocked(kid string) (crypto.PublicKey, bool) {
+	if kid != "" {
+		k, ok := v.keys[kid]
+		return k, ok
+	}
+	if len(v.keys) == 1 {
+		for _, k := range v.keys {
+			return k, true
+		}
+	}
+	return nil, false
+}
+
+type jwksDocument struct {
+	Keys []jwkKey `json:"keys"`
+}
+
+type jwkKey struct {
+	Kty string `json:"kty"`
+	Kid string `json:"kid"`
+	Use string `json:"use"`
+	Alg string `json:"alg"`
+	N   string `json:"n"`
+	E   string `json:"e"`
+	Crv string `json:"crv"`
+	X   string `json:"x"`
+	Y   string `json:"y"`
+}
+
+func (v *ClerkVerifier) refreshJWKS(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, errReq := http.NewRequestWithContext(ctx, http.MethodGet, v.jwksURL, nil)
+	if errReq != nil {
+		return fmt.Errorf("create jwks request: %w", errReq)
+	}
+	resp, errDo := v.httpClient.Do(req)
+	if errDo != nil {
+		return fmt.Errorf("fetch jwks: %w", errDo)
+	}
+	defer func() {
+		if errClose := resp.Body.Close(); errClose != nil {
+			// Best-effort close; response body is already read or discarded.
+			_ = errClose
+		}
+	}()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("jwks endpoint returned status %d", resp.StatusCode)
+	}
+	body, errRead := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if errRead != nil {
+		return fmt.Errorf("read jwks body: %w", errRead)
+	}
+	var doc jwksDocument
+	if errUnmarshal := json.Unmarshal(body, &doc); errUnmarshal != nil {
+		return fmt.Errorf("decode jwks json: %w", errUnmarshal)
+	}
+
+	parsed := make(map[string]crypto.PublicKey, len(doc.Keys))
+	for _, k := range doc.Keys {
+		pub, errParse := parseJWKPublicKey(k)
+		if errParse != nil {
+			continue
+		}
+		keyID := k.Kid
+		if keyID == "" {
+			keyID = fmt.Sprintf("_key_%d", len(parsed))
+		}
+		parsed[keyID] = pub
+	}
+	if len(parsed) == 0 {
+		return fmt.Errorf("jwks contained no usable signing keys")
+	}
+
+	v.mu.Lock()
+	v.keys = parsed
+	v.fetchedAt = v.nowFunc()
+	v.mu.Unlock()
+	return nil
+}
+
+func parseJWKPublicKey(k jwkKey) (crypto.PublicKey, error) {
+	switch k.Kty {
+	case "RSA":
+		nBytes, errN := base64.RawURLEncoding.DecodeString(k.N)
+		if errN != nil || len(nBytes) == 0 {
+			return nil, fmt.Errorf("invalid RSA modulus")
+		}
+		eBytes, errE := base64.RawURLEncoding.DecodeString(k.E)
+		if errE != nil || len(eBytes) == 0 {
+			return nil, fmt.Errorf("invalid RSA exponent")
+		}
+		n := new(big.Int).SetBytes(nBytes)
+		e := int(new(big.Int).SetBytes(eBytes).Int64())
+		if e <= 0 {
+			return nil, fmt.Errorf("invalid RSA exponent value")
+		}
+		return &rsa.PublicKey{N: n, E: e}, nil
+	case "EC":
+		if k.Crv != "P-256" {
+			return nil, fmt.Errorf("unsupported EC curve %q", k.Crv)
+		}
+		xBytes, errX := base64.RawURLEncoding.DecodeString(k.X)
+		if errX != nil || len(xBytes) == 0 {
+			return nil, fmt.Errorf("invalid EC x coordinate")
+		}
+		yBytes, errY := base64.RawURLEncoding.DecodeString(k.Y)
+		if errY != nil || len(yBytes) == 0 {
+			return nil, fmt.Errorf("invalid EC y coordinate")
+		}
+		return &ecdsa.PublicKey{
+			Curve: elliptic.P256(),
+			X:     new(big.Int).SetBytes(xBytes),
+			Y:     new(big.Int).SetBytes(yBytes),
+		}, nil
+	default:
+		return nil, fmt.Errorf("unsupported key type %q", k.Kty)
+	}
+}

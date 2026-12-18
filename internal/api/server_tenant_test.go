@@ -1,0 +1,234 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	tenantcore "github.com/router-for-me/CLIProxyAPI/v8/internal/tenant"
+	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
+)
+
+func TestTenantEndToEndFlow(t *testing.T) {
+	privKey, errGen := rsa.GenerateKey(rand.Reader, 2048)
+	if errGen != nil {
+		t.Fatalf("generate rsa key: %v", errGen)
+	}
+	kid := "e2e-kid-1"
+	nB64 := base64.RawURLEncoding.EncodeToString(privKey.PublicKey.N.Bytes())
+	eB64 := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(privKey.PublicKey.E)).Bytes())
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := json.Marshal(map[string]any{
+			"keys": []map[string]any{
+				{"kty": "RSA", "kid": kid, "use": "sig", "alg": "RS256", "n": nB64, "e": eB64},
+			},
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(raw)
+	}))
+	t.Cleanup(jwksSrv.Close)
+
+	now := time.Date(2026, 12, 18, 15, 0, 0, 0, time.UTC)
+	issuer := "https://clerk.sudosapient.test"
+	signJWT := func(claims map[string]any) string {
+		hdr, _ := json.Marshal(map[string]any{"alg": "RS256", "typ": "JWT", "kid": kid})
+		pay, _ := json.Marshal(claims)
+		input := base64.RawURLEncoding.EncodeToString(hdr) + "." + base64.RawURLEncoding.EncodeToString(pay)
+		digest := sha256.Sum256([]byte(input))
+		sig, errSign := rsa.SignPKCS1v15(rand.Reader, privKey, crypto.SHA256, digest[:])
+		if errSign != nil {
+			t.Fatalf("sign jwt: %v", errSign)
+		}
+		return input + "." + base64.RawURLEncoding.EncodeToString(sig)
+	}
+
+	store, errStore := tenantcore.NewBBoltStore(filepath.Join(t.TempDir(), "e2e-tenant.db"))
+	if errStore != nil {
+		t.Fatalf("new bbolt store: %v", errStore)
+	}
+	t.Cleanup(func() {
+		sdkaccess.UnregisterProvider(tenantcore.AccessProviderID)
+		_ = store.Close()
+	})
+
+	verifier := tenantcore.NewClerkVerifier(config.TenantClerkConfig{
+		JWKSURL:    jwksSrv.URL,
+		Issuer:     issuer,
+		AdminRoles: []string{"org:admin"},
+	}, nil, jwksSrv.Client())
+	svc := tenantcore.NewService(store, verifier, tenantcore.UserLimits{}, tenantcore.DefaultPlanID)
+	svc.SetNowFunc(func() time.Time { return now })
+
+	cfg := &config.Config{
+		Port: 0,
+		RemoteManagement: config.RemoteManagement{
+			SecretKey: "test-mgmt-secret",
+		},
+	}
+	accessManager := sdkaccess.NewManager()
+	srv := NewServer(cfg, nil, accessManager, "", WithTenantService(svc))
+	handler := srv.Handler()
+
+	userJWT := signJWT(map[string]any{
+		"sub":   "user_member_1",
+		"iss":   issuer,
+		"exp":   now.Add(time.Hour).Unix(),
+		"email": "member@sudosapient.dev",
+	})
+	adminJWT := signJWT(map[string]any{
+		"sub":      "user_admin_1",
+		"iss":      issuer,
+		"exp":      now.Add(time.Hour).Unix(),
+		"email":    "admin@sudosapient.dev",
+		"org_role": "org:admin",
+	})
+
+	doReq := func(method, path, authHeader string, body any) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			raw, errMarshal := json.Marshal(body)
+			if errMarshal != nil {
+				t.Fatalf("marshal body: %v", errMarshal)
+			}
+			buf.Write(raw)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		if authHeader != "" {
+			req.Header.Set("Authorization", authHeader)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Clerk-authenticated user calls /v8/tenant/me -> auto-provisioned with default subscription.
+	meRec := doReq(http.MethodGet, "/v8/tenant/me", "Bearer "+userJWT, nil)
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("GET /v8/tenant/me status=%d body=%s", meRec.Code, meRec.Body.String())
+	}
+	var meResp struct {
+		User struct {
+			ID string `json:"id"`
+		} `json:"user"`
+		Subscription struct {
+			UserID   string `json:"user_id"`
+			PlanID   string `json:"plan_id"`
+			Enforced bool   `json:"enforced"`
+		} `json:"subscription"`
+	}
+	if err := json.Unmarshal(meRec.Body.Bytes(), &meResp); err != nil {
+		t.Fatalf("unmarshal /me: %v", err)
+	}
+	if meResp.User.ID != "user_member_1" || meResp.Subscription.UserID != "user_member_1" || meResp.Subscription.Enforced {
+		t.Fatalf("unexpected /me response: %+v", meResp)
+	}
+
+	// 2. Non-admin user cannot create workspace API keys (403).
+	forbiddenRec := doReq(http.MethodPost, "/v8/tenant/workspace/api-keys", "Bearer "+userJWT, map[string]any{"name": "nope"})
+	if forbiddenRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin workspace key creation, got %d", forbiddenRec.Code)
+	}
+
+	// 3. User creates a sub API key tied to their account.
+	createUserKeyRec := doReq(http.MethodPost, "/v8/tenant/me/api-keys", "Bearer "+userJWT, map[string]any{"name": "cli-dev"})
+	if createUserKeyRec.Code != http.StatusCreated {
+		t.Fatalf("create user key status=%d body=%s", createUserKeyRec.Code, createUserKeyRec.Body.String())
+	}
+	var createdUserKey tenantcore.CreatedAPIKey
+	if err := json.Unmarshal(createUserKeyRec.Body.Bytes(), &createdUserKey); err != nil {
+		t.Fatalf("unmarshal user key: %v", err)
+	}
+	if createdUserKey.Key == "" || createdUserKey.Scope != tenantcore.APIKeyScopeUser {
+		t.Fatalf("unexpected created user key: %+v", createdUserKey)
+	}
+
+	// 4. Admin sets a user-specific limit of 1 request/minute for user_member_1.
+	limitRec := doReq(http.MethodPut, "/v8/tenant/admin/users/user_member_1/limits", "Bearer "+adminJWT, map[string]any{
+		"limits": map[string]any{"requests_per_minute": 1},
+	})
+	if limitRec.Code != http.StatusOK {
+		t.Fatalf("update user limits status=%d body=%s", limitRec.Code, limitRec.Body.String())
+	}
+
+	// 5. Admin creates a workspace-level API key that bypasses user limits.
+	createWSRec := doReq(http.MethodPost, "/v8/tenant/workspace/api-keys", "Bearer "+adminJWT, map[string]any{"name": "internal-shared"})
+	if createWSRec.Code != http.StatusCreated {
+		t.Fatalf("create workspace key status=%d body=%s", createWSRec.Code, createWSRec.Body.String())
+	}
+	var createdWSKey tenantcore.CreatedAPIKey
+	if err := json.Unmarshal(createWSRec.Body.Bytes(), &createdWSKey); err != nil {
+		t.Fatalf("unmarshal workspace key: %v", err)
+	}
+	if !createdWSKey.BypassUserLimits || createdWSKey.Scope != tenantcore.APIKeyScopeWorkspace {
+		t.Fatalf("unexpected workspace key: %+v", createdWSKey)
+	}
+
+	// 6. Proxy calls with user sub API key: 1st succeeds, 2nd is rate-limited (429).
+	r1 := doReq(http.MethodGet, "/v1/models", "Bearer "+createdUserKey.Key, nil)
+	if r1.Code != http.StatusOK {
+		t.Fatalf("1st user proxy request expected 200, got %d body=%s", r1.Code, r1.Body.String())
+	}
+	r2 := doReq(http.MethodGet, "/v1/models", "Bearer "+createdUserKey.Key, nil)
+	if r2.Code != http.StatusTooManyRequests {
+		t.Fatalf("2nd user proxy request expected 429, got %d body=%s", r2.Code, r2.Body.String())
+	}
+
+	// 7. Proxy calls with workspace API key: always succeed and never hit user limits.
+	for i := 0; i < 3; i++ {
+		wsReq := doReq(http.MethodGet, "/v1/models", "Bearer "+createdWSKey.Key, nil)
+		if wsReq.Code != http.StatusOK {
+			t.Fatalf("workspace proxy request %d expected 200, got %d body=%s", i, wsReq.Code, wsReq.Body.String())
+		}
+	}
+
+	// 8. Admin creates a plan and assigns a separate subscription to user_member_1.
+	planRec := doReq(http.MethodPut, "/v8/tenant/admin/plans/team", "Bearer test-mgmt-secret", map[string]any{
+		"name":        "Team",
+		"price_cents": 2900,
+		"currency":    "USD",
+		"interval":    "month",
+		"active":      true,
+		"limits":      map[string]any{"requests_per_day": 5000},
+	})
+	if planRec.Code != http.StatusOK {
+		t.Fatalf("upsert plan status=%d body=%s", planRec.Code, planRec.Body.String())
+	}
+	subRec := doReq(http.MethodPut, "/v8/tenant/admin/users/user_member_1/subscription", "Bearer test-mgmt-secret", map[string]any{
+		"plan_id":  "team",
+		"status":   "active",
+		"enforced": false,
+	})
+	if subRec.Code != http.StatusOK {
+		t.Fatalf("upsert user subscription status=%d body=%s", subRec.Code, subRec.Body.String())
+	}
+
+	// 9. User revokes their sub API key -> subsequent proxy calls return 401.
+	delRec := doReq(http.MethodDelete, "/v8/tenant/me/api-keys/"+createdUserKey.ID, "Bearer "+userJWT, nil)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("revoke user key status=%d body=%s", delRec.Code, delRec.Body.String())
+	}
+	revokedReq := doReq(http.MethodGet, "/v1/models", "Bearer "+createdUserKey.Key, nil)
+	if revokedReq.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked key expected 401, got %d body=%s", revokedReq.Code, revokedReq.Body.String())
+	}
+
+	// Verify Stop succeeds cleanly.
+	if errStop := srv.Stop(context.Background()); errStop != nil {
+		t.Fatalf("stop server: %v", errStop)
+	}
+}

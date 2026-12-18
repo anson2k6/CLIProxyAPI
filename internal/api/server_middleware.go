@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/safemode"
+	tenantcore "github.com/router-for-me/CLIProxyAPI/v8/internal/tenant"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -486,11 +488,19 @@ func corsAllowHeadersValue(req *http.Request) string {
 // using the configured authentication providers. When no providers are available,
 // it allows all requests (legacy behaviour).
 func AuthMiddleware(manager *sdkaccess.Manager) gin.HandlerFunc {
-	return accessAuthMiddleware(manager, false)
+	return accessAuthMiddleware(manager, nil, false)
+}
+
+func (s *Server) authMiddleware() gin.HandlerFunc {
+	return accessAuthMiddleware(s.accessManager, s.tenantService, false)
+}
+
+func (s *Server) realtimeStandardAuthMiddleware() gin.HandlerFunc {
+	return accessAuthMiddleware(s.accessManager, s.tenantService, true)
 }
 
 func realtimeStandardAuthMiddleware(manager *sdkaccess.Manager) gin.HandlerFunc {
-	return accessAuthMiddleware(manager, true)
+	return accessAuthMiddleware(manager, nil, true)
 }
 
 func closeUnconsumedRequestOnAbort(c *gin.Context) {
@@ -503,7 +513,7 @@ func closeUnconsumedRequestOnAbort(c *gin.Context) {
 	}
 }
 
-func accessAuthMiddleware(manager *sdkaccess.Manager, realtimeError bool) gin.HandlerFunc {
+func accessAuthMiddleware(manager *sdkaccess.Manager, tenantSvc *tenantcore.Service, realtimeError bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if manager == nil {
 			middleware.CaptureAuthenticatedRequestBody(c)
@@ -525,6 +535,31 @@ func accessAuthMiddleware(manager *sdkaccess.Manager, realtimeError bool) gin.Ha
 				reqCtx := coreusage.WithAPIKey(c.Request.Context(), result.Principal)
 				reqCtx = coreusage.WithAccessProvider(reqCtx, result.Provider)
 				reqCtx = coreusage.WithIsNativeKey(reqCtx, coreusage.IsNativeAccessProvider(result.Provider))
+				if identity := tenantcore.IdentityFromAccessResult(result); identity != nil {
+					c.Set("tenantIdentity", identity)
+					reqCtx = tenantcore.WithIdentity(reqCtx, identity)
+					if tenantSvc != nil {
+						if errLimit := tenantSvc.CheckAndReserveRequest(reqCtx, identity); errLimit != nil {
+							var limitErr *tenantcore.LimitExceededError
+							if errors.As(errLimit, &limitErr) {
+								closeUnconsumedRequestOnAbort(c)
+								if secs := int(limitErr.RetryAfter.Seconds()); secs > 0 {
+									c.Header("Retry-After", strconv.Itoa(secs))
+								}
+								c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+									"error": gin.H{
+										"message": limitErr.Error(),
+										"type":    "rate_limit_error",
+										"param":   limitErr.Metric,
+										"code":    "rate_limit_exceeded",
+									},
+								})
+								return
+							}
+							log.WithError(errLimit).Warn("tenant limit check failed; allowing request")
+						}
+					}
+				}
 				c.Request = c.Request.WithContext(reqCtx)
 			}
 			middleware.CaptureAuthenticatedRequestBody(c)
@@ -562,8 +597,15 @@ func accessAuthMiddleware(manager *sdkaccess.Manager, realtimeError bool) gin.Ha
 	}
 }
 
+func (s *Server) realtimeAuthMiddleware(handler *codexlive.Handler) gin.HandlerFunc {
+	return realtimeAuthMiddlewareWithFallback(s.realtimeStandardAuthMiddleware(), handler)
+}
+
 func realtimeAuthMiddleware(manager *sdkaccess.Manager, handler *codexlive.Handler) gin.HandlerFunc {
-	fallback := realtimeStandardAuthMiddleware(manager)
+	return realtimeAuthMiddlewareWithFallback(realtimeStandardAuthMiddleware(manager), handler)
+}
+
+func realtimeAuthMiddlewareWithFallback(fallback gin.HandlerFunc, handler *codexlive.Handler) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		authorization, matched, errAuthenticate := handler.AuthenticateClientSecret(c.Request)
 		if !matched {

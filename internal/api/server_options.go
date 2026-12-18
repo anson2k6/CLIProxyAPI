@@ -10,6 +10,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
+	tenantcore "github.com/router-for-me/CLIProxyAPI/v8/internal/tenant"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -29,6 +30,7 @@ type serverOptionConfig struct {
 	pluginHost            *pluginhost.Host
 	configReloadHook      func(context.Context, *config.Config)
 	exampleAPIKeySafeMode bool
+	tenantService         *tenantcore.Service
 }
 
 // ServerOption customises HTTP server construction.
@@ -146,5 +148,13 @@ func WithConfigReloadHook(hook func(context.Context, *config.Config)) ServerOpti
 func WithExampleAPIKeySafeMode() ServerOption {
 	return func(cfg *serverOptionConfig) {
 		cfg.exampleAPIKeySafeMode = true
+	}
+}
+
+// WithTenantService injects a pre-built multi-tenant service (Clerk auth, user/workspace API keys,
+// user-specific limits, and per-user subscriptions) into the server.
+func WithTenantService(svc *tenantcore.Service) ServerOption {
+	return func(cfg *serverOptionConfig) {
+		cfg.tenantService = svc
 	}
 }

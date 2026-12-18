@@ -1,0 +1,555 @@
+package tenant
+
+import (
+	"crypto/subtle"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/MoeForge/moego/json"
+	"github.com/gin-gonic/gin"
+	tenantcore "github.com/router-for-me/CLIProxyAPI/v8/internal/tenant"
+	"golang.org/x/crypto/bcrypt"
+)
+
+const (
+	ctxKeyClerkClaims = "tenant.clerk_claims"
+	ctxKeyActorID     = "tenant.actor_id"
+	maxJSONBodyBytes  = 1 << 20
+)
+
+// Handler exposes HTTP endpoints for Clerk-authenticated user API keys,
+// workspace-level API keys, user-specific limits, and per-user subscriptions.
+type Handler struct {
+	service            *tenantcore.Service
+	managementSecretFn func() string
+}
+
+// NewHandler constructs a tenant HTTP handler.
+func NewHandler(service *tenantcore.Service, managementSecretFn func() string) *Handler {
+	return &Handler{
+		service:            service,
+		managementSecretFn: managementSecretFn,
+	}
+}
+
+// RegisterRoutes attaches all /v8/tenant routes to router.
+func (h *Handler) RegisterRoutes(router gin.IRouter) {
+	if h == nil || h.service == nil || router == nil {
+		return
+	}
+	group := router.Group("/v8/tenant")
+
+	// User self-service endpoints authenticated via Clerk session JWT.
+	me := group.Group("/me")
+	me.Use(h.clerkAuthMiddleware())
+	{
+		me.GET("", h.GetMe)
+		me.GET("/api-keys", h.ListMyAPIKeys)
+		me.POST("/api-keys", h.CreateMyAPIKey)
+		me.DELETE("/api-keys/:id", h.RevokeMyAPIKey)
+		me.GET("/usage", h.GetMyUsage)
+		me.GET("/subscription", h.GetMySubscription)
+	}
+
+	// Workspace-level API keys (bypass user limits) — accessible by Clerk admins or management secret.
+	ws := group.Group("/workspace")
+	ws.Use(h.adminAuthMiddleware())
+	{
+		ws.GET("/api-keys", h.ListWorkspaceAPIKeys)
+		ws.POST("/api-keys", h.CreateWorkspaceAPIKey)
+		ws.DELETE("/api-keys/:id", h.RevokeWorkspaceAPIKey)
+		ws.GET("/usage", h.GetWorkspaceUsage)
+	}
+
+	// Admin endpoints for user limits, plans, and per-user subscriptions.
+	admin := group.Group("/admin")
+	admin.Use(h.adminAuthMiddleware())
+	{
+		admin.GET("/users", h.ListUsers)
+		admin.PUT("/users/:user_id/limits", h.UpdateUserLimits)
+		admin.PUT("/users/:user_id/disabled", h.SetUserDisabled)
+		admin.GET("/plans", h.ListPlans)
+		admin.PUT("/plans/:plan_id", h.UpsertPlan)
+		admin.PUT("/users/:user_id/subscription", h.UpsertUserSubscription)
+	}
+}
+
+func (h *Handler) clerkAuthMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		verifier := h.service.Clerk()
+		if verifier == nil {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "clerk authentication is not configured"})
+			return
+		}
+		token := extractBearer(c.GetHeader("Authorization"))
+		if token == "" {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing clerk authorization token"})
+			return
+		}
+		claims, errVerify := verifier.VerifyToken(c.Request.Context(), token)
+		if errVerify != nil {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid clerk token"})
+			return
+		}
+		user, _, errUser := h.service.EnsureUserFromClerk(c.Request.Context(), claims)
+		if errUser != nil {
+			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "failed to provision user"})
+			return
+		}
+		if user.Disabled {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "user account is disabled"})
+			return
+		}
+		c.Set(ctxKeyClerkClaims, claims)
+		c.Set(ctxKeyActorID, claims.Subject)
+		c.Next()
+	}
+}
+
+func (h *Handler) adminAuthMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		token := extractBearer(c.GetHeader("Authorization"))
+		mgmtHeader := strings.TrimSpace(c.GetHeader("X-Management-Key"))
+
+		// 1. Allow existing management secret key for backend/operator automation.
+		if h.matchesManagementSecret(mgmtHeader) || h.matchesManagementSecret(token) {
+			c.Set(ctxKeyActorID, "management-admin")
+			c.Next()
+			return
+		}
+
+		// 2. Otherwise require a verified Clerk JWT with admin role or admin user ID.
+		verifier := h.service.Clerk()
+		if verifier == nil {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "admin authentication required"})
+			return
+		}
+		if token == "" {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing authorization token"})
+			return
+		}
+		claims, errVerify := verifier.VerifyToken(c.Request.Context(), token)
+		if errVerify != nil {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid clerk token"})
+			return
+		}
+		if !verifier.IsAdmin(claims) {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "workspace admin privileges required"})
+			return
+		}
+		_, _, _ = h.service.EnsureUserFromClerk(c.Request.Context(), claims)
+		c.Set(ctxKeyClerkClaims, claims)
+		c.Set(ctxKeyActorID, claims.Subject)
+		c.Next()
+	}
+}
+
+func (h *Handler) matchesManagementSecret(candidate string) bool {
+	if candidate == "" || h.managementSecretFn == nil {
+		return false
+	}
+	secret := strings.TrimSpace(h.managementSecretFn())
+	if secret == "" {
+		return false
+	}
+	if strings.HasPrefix(secret, "$2a$") || strings.HasPrefix(secret, "$2b$") || strings.HasPrefix(secret, "$2y$") {
+		return bcrypt.CompareHashAndPassword([]byte(secret), []byte(candidate)) == nil
+	}
+	return subtle.ConstantTimeCompare([]byte(secret), []byte(candidate)) == 1
+}
+
+func (h *Handler) GetMe(c *gin.Context) {
+	claims := claimsFromContext(c)
+	if claims == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	ctx := c.Request.Context()
+	user, errUser := h.service.GetUser(ctx, claims.Subject)
+	if errUser != nil {
+		writeServiceError(c, errUser)
+		return
+	}
+	limits, errLimits := h.service.ResolveEffectiveUserLimits(ctx, user.ID)
+	if errLimits != nil {
+		writeServiceError(c, errLimits)
+		return
+	}
+	usageSummary, errUsage := h.service.GetUserUsageSummary(ctx, user.ID)
+	if errUsage != nil {
+		writeServiceError(c, errUsage)
+		return
+	}
+	sub, errSub := h.service.EnsureUserSubscription(ctx, user.ID)
+	if errSub != nil {
+		writeServiceError(c, errSub)
+		return
+	}
+	var plan *tenantcore.SubscriptionPlan
+	if sub != nil && sub.PlanID != "" {
+		plan, _ = h.service.GetPlan(ctx, sub.PlanID)
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"user":             user,
+		"is_admin":         h.service.Clerk().IsAdmin(claims),
+		"effective_limits": limits,
+		"usage":            usageSummary,
+		"subscription":     sub,
+		"plan":             plan,
+	})
+}
+
+func (h *Handler) ListMyAPIKeys(c *gin.Context) {
+	claims := claimsFromContext(c)
+	if claims == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	keys, errList := h.service.ListUserAPIKeys(c.Request.Context(), claims.Subject)
+	if errList != nil {
+		writeServiceError(c, errList)
+		return
+	}
+	if keys == nil {
+		keys = []*tenantcore.APIKey{}
+	}
+	c.JSON(http.StatusOK, gin.H{"api_keys": keys})
+}
+
+type createUserKeyRequest struct {
+	Name      string                 `json:"name"`
+	ExpiresAt *time.Time             `json:"expires_at,omitempty"`
+	Limits    *tenantcore.UserLimits `json:"limits,omitempty"`
+}
+
+func (h *Handler) CreateMyAPIKey(c *gin.Context) {
+	claims := claimsFromContext(c)
+	if claims == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	var req createUserKeyRequest
+	if errDecode := decodeOptionalJSON(c.Request.Body, &req); errDecode != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+	created, errCreate := h.service.CreateUserAPIKey(c.Request.Context(), claims.Subject, req.Name, req.Limits, req.ExpiresAt)
+	if errCreate != nil {
+		writeServiceError(c, errCreate)
+		return
+	}
+	c.JSON(http.StatusCreated, created)
+}
+
+func (h *Handler) RevokeMyAPIKey(c *gin.Context) {
+	claims := claimsFromContext(c)
+	if claims == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	keyID := strings.TrimSpace(c.Param("id"))
+	if errRevoke := h.service.RevokeUserAPIKey(c.Request.Context(), claims.Subject, keyID); errRevoke != nil {
+		writeServiceError(c, errRevoke)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "revoked", "id": keyID})
+}
+
+func (h *Handler) GetMyUsage(c *gin.Context) {
+	claims := claimsFromContext(c)
+	if claims == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	ctx := c.Request.Context()
+	summary, errSummary := h.service.GetUserUsageSummary(ctx, claims.Subject)
+	if errSummary != nil {
+		writeServiceError(c, errSummary)
+		return
+	}
+	limits, errLimits := h.service.ResolveEffectiveUserLimits(ctx, claims.Subject)
+	if errLimits != nil {
+		writeServiceError(c, errLimits)
+		return
+	}
+	keys, errKeys := h.service.ListUserAPIKeys(ctx, claims.Subject)
+	if errKeys != nil {
+		writeServiceError(c, errKeys)
+		return
+	}
+	perKey := make(map[string]tenantcore.UsageSummary, len(keys))
+	for _, k := range keys {
+		if kSummary, errK := h.service.GetAPIKeyUsageSummary(ctx, k.ID); errK == nil {
+			perKey[k.ID] = kSummary
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"usage":            summary,
+		"effective_limits": limits,
+		"by_api_key":       perKey,
+	})
+}
+
+func (h *Handler) GetMySubscription(c *gin.Context) {
+	claims := claimsFromContext(c)
+	if claims == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	ctx := c.Request.Context()
+	sub, errSub := h.service.EnsureUserSubscription(ctx, claims.Subject)
+	if errSub != nil {
+		writeServiceError(c, errSub)
+		return
+	}
+	var plan *tenantcore.SubscriptionPlan
+	if sub != nil && sub.PlanID != "" {
+		plan, _ = h.service.GetPlan(ctx, sub.PlanID)
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"subscription": sub,
+		"plan":         plan,
+	})
+}
+
+func (h *Handler) ListWorkspaceAPIKeys(c *gin.Context) {
+	keys, errList := h.service.ListWorkspaceAPIKeys(c.Request.Context())
+	if errList != nil {
+		writeServiceError(c, errList)
+		return
+	}
+	if keys == nil {
+		keys = []*tenantcore.APIKey{}
+	}
+	c.JSON(http.StatusOK, gin.H{"api_keys": keys})
+}
+
+type createWorkspaceKeyRequest struct {
+	Name      string     `json:"name"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+}
+
+func (h *Handler) CreateWorkspaceAPIKey(c *gin.Context) {
+	var req createWorkspaceKeyRequest
+	if errDecode := decodeOptionalJSON(c.Request.Body, &req); errDecode != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+	actor := actorFromContext(c)
+	created, errCreate := h.service.CreateWorkspaceAPIKey(c.Request.Context(), actor, req.Name, req.ExpiresAt)
+	if errCreate != nil {
+		writeServiceError(c, errCreate)
+		return
+	}
+	c.JSON(http.StatusCreated, created)
+}
+
+func (h *Handler) RevokeWorkspaceAPIKey(c *gin.Context) {
+	keyID := strings.TrimSpace(c.Param("id"))
+	if errRevoke := h.service.RevokeWorkspaceAPIKey(c.Request.Context(), keyID); errRevoke != nil {
+		writeServiceError(c, errRevoke)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "revoked", "id": keyID})
+}
+
+func (h *Handler) GetWorkspaceUsage(c *gin.Context) {
+	ctx := c.Request.Context()
+	summary, errSummary := h.service.GetWorkspaceUsageSummary(ctx)
+	if errSummary != nil {
+		writeServiceError(c, errSummary)
+		return
+	}
+	keys, errKeys := h.service.ListWorkspaceAPIKeys(ctx)
+	if errKeys != nil {
+		writeServiceError(c, errKeys)
+		return
+	}
+	perKey := make(map[string]tenantcore.UsageSummary, len(keys))
+	for _, k := range keys {
+		if kSummary, errK := h.service.GetAPIKeyUsageSummary(ctx, k.ID); errK == nil {
+			perKey[k.ID] = kSummary
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"usage":      summary,
+		"by_api_key": perKey,
+	})
+}
+
+func (h *Handler) ListUsers(c *gin.Context) {
+	users, errList := h.service.ListUsers(c.Request.Context())
+	if errList != nil {
+		writeServiceError(c, errList)
+		return
+	}
+	if users == nil {
+		users = []*tenantcore.User{}
+	}
+	c.JSON(http.StatusOK, gin.H{"users": users})
+}
+
+type updateUserLimitsRequest struct {
+	Limits *tenantcore.UserLimits `json:"limits"`
+}
+
+func (h *Handler) UpdateUserLimits(c *gin.Context) {
+	userID := strings.TrimSpace(c.Param("user_id"))
+	var req updateUserLimitsRequest
+	if errDecode := decodeJSON(c.Request.Body, &req); errDecode != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+	updated, errUpdate := h.service.UpdateUserLimits(c.Request.Context(), userID, req.Limits)
+	if errUpdate != nil {
+		writeServiceError(c, errUpdate)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"user": updated})
+}
+
+type setUserDisabledRequest struct {
+	Disabled bool `json:"disabled"`
+}
+
+func (h *Handler) SetUserDisabled(c *gin.Context) {
+	userID := strings.TrimSpace(c.Param("user_id"))
+	var req setUserDisabledRequest
+	if errDecode := decodeJSON(c.Request.Body, &req); errDecode != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+	updated, errUpdate := h.service.SetUserDisabled(c.Request.Context(), userID, req.Disabled)
+	if errUpdate != nil {
+		writeServiceError(c, errUpdate)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"user": updated})
+}
+
+func (h *Handler) ListPlans(c *gin.Context) {
+	plans, errList := h.service.ListPlans(c.Request.Context())
+	if errList != nil {
+		writeServiceError(c, errList)
+		return
+	}
+	if plans == nil {
+		plans = []*tenantcore.SubscriptionPlan{}
+	}
+	c.JSON(http.StatusOK, gin.H{"plans": plans})
+}
+
+func (h *Handler) UpsertPlan(c *gin.Context) {
+	planID := strings.TrimSpace(c.Param("plan_id"))
+	var plan tenantcore.SubscriptionPlan
+	if errDecode := decodeJSON(c.Request.Body, &plan); errDecode != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+	plan.ID = planID
+	if plan.Name == "" {
+		plan.Name = planID
+	}
+	saved, errSave := h.service.UpsertPlan(c.Request.Context(), &plan)
+	if errSave != nil {
+		writeServiceError(c, errSave)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"plan": saved})
+}
+
+func (h *Handler) UpsertUserSubscription(c *gin.Context) {
+	userID := strings.TrimSpace(c.Param("user_id"))
+	var sub tenantcore.UserSubscription
+	if errDecode := decodeJSON(c.Request.Body, &sub); errDecode != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+	sub.UserID = userID
+	saved, errSave := h.service.UpsertUserSubscription(c.Request.Context(), &sub)
+	if errSave != nil {
+		writeServiceError(c, errSave)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"subscription": saved})
+}
+
+func claimsFromContext(c *gin.Context) *tenantcore.ClerkClaims {
+	if c == nil {
+		return nil
+	}
+	val, exists := c.Get(ctxKeyClerkClaims)
+	if !exists {
+		return nil
+	}
+	claims, _ := val.(*tenantcore.ClerkClaims)
+	return claims
+}
+
+func actorFromContext(c *gin.Context) string {
+	if c == nil {
+		return ""
+	}
+	if val, exists := c.Get(ctxKeyActorID); exists {
+		if s, ok := val.(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+func extractBearer(header string) string {
+	trimmed := strings.TrimSpace(header)
+	if trimmed == "" {
+		return ""
+	}
+	parts := strings.SplitN(trimmed, " ", 2)
+	if len(parts) == 2 && strings.EqualFold(parts[0], "bearer") {
+		return strings.TrimSpace(parts[1])
+	}
+	return ""
+}
+
+func decodeJSON(r io.Reader, dst any) error {
+	if r == nil {
+		return errors.New("empty body")
+	}
+	data, errRead := io.ReadAll(io.LimitReader(r, maxJSONBodyBytes))
+	if errRead != nil {
+		return errRead
+	}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return errors.New("empty body")
+	}
+	return json.Unmarshal(data, dst)
+}
+
+func decodeOptionalJSON(r io.Reader, dst any) error {
+	if r == nil {
+		return nil
+	}
+	data, errRead := io.ReadAll(io.LimitReader(r, maxJSONBodyBytes))
+	if errRead != nil {
+		return errRead
+	}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return nil
+	}
+	return json.Unmarshal(data, dst)
+}
+
+func writeServiceError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, tenantcore.ErrNotFound):
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+	case errors.Is(err, tenantcore.ErrForbidden):
+		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+	case errors.Is(err, tenantcore.ErrInvalidArgument):
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	default:
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	}
+}

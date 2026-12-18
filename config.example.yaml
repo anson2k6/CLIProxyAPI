@@ -1567,6 +1567,30 @@ plugins:
       config-object:
         mode: "safe"
 
+# Multi-tenant authentication (Clerk), user sub API keys, workspace-level API keys,
+# user-specific limits, and per-user subscription scaffolding.
+# Can also be configured via environment variables:
+#   TENANT_ENABLED=true, CLERK_JWKS_URL, CLERK_ISSUER, CLERK_ADMIN_USER_IDS, TENANT_POSTGRES_DSN
+# tenant:
+#   enabled: false
+#   clerk:
+#     jwks-url: ""              # e.g. https://your-clerk-domain/.well-known/jwks.json
+#     issuer: ""                # e.g. https://your-clerk-domain
+#     authorized-parties: []    # optional allowed azp origins
+#     admin-roles: ["org:admin", "admin"]
+#     admin-user-ids: []        # explicit Clerk user IDs with workspace admin privileges
+#   storage:
+#     driver: "bbolt"           # "bbolt" (default) or "postgres"
+#     bbolt-path: ""            # defaults to "<auth-dir>/tenant.db"
+#     postgres-dsn: ""          # or TENANT_POSTGRES_DSN
+#   default-limits:
+#     requests-per-minute: 0    # 0 = unlimited
+#     requests-per-day: 0
+#     requests-per-month: 0
+#     tokens-per-day: 0
+#     tokens-per-month: 0
+#   default-plan-id: "free"
+
 # Legacy compatibility reference (comments only; not part of this v8 template).
 # Old files and /v0/management still work without a v8 write. Existing legacy-only
 # fields remain in their old locations until a successful v8 configuration write.

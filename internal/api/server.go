@@ -20,6 +20,7 @@ import (
 	"github.com/gin-gonic/gin"
 	managementHandlers "github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/management"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/managementv8"
+	tenantHandlers "github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/tenant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/middleware"
 	codexlive "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/live"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/client/musecode"
@@ -29,11 +30,13 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/managementasset"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
+	tenantcore "github.com/router-for-me/CLIProxyAPI/v8/internal/tenant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/wstunnel"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/openai"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/net/http2"
 	"gopkg.in/yaml.v3"
@@ -91,6 +94,11 @@ type Server struct {
 	// management handler
 	mgmt   *managementHandlers.Handler
 	mgmtV8 *managementv8.Handler
+
+	// multi-tenant service and HTTP handler
+	tenantService *tenantcore.Service
+	tenantOwned   bool
+	tenantHandler *tenantHandlers.Handler
 
 	// pluginHost owns dynamic plugin Management API route dispatch.
 	pluginHost *pluginhost.Host
@@ -238,6 +246,32 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 		optionState.pluginHost.SetModelExecutor(s.handlers)
 		optionState.pluginHost.SetAuthManager(authManager)
 	}
+	// Initialize multi-tenant service (Clerk auth, user/workspace API keys, limits, subscriptions).
+	if optionState.tenantService != nil {
+		s.tenantService = optionState.tenantService
+	} else if cfg != nil && cfg.Tenant.IsEnabled() {
+		svc, errTenant := tenantcore.NewServiceFromConfig(context.Background(), cfg)
+		if errTenant != nil {
+			log.WithError(errTenant).Error("failed to initialize tenant service")
+		} else {
+			s.tenantService = svc
+			s.tenantOwned = true
+		}
+	}
+	if s.tenantService != nil {
+		sdkaccess.RegisterProvider(tenantcore.AccessProviderID, tenantcore.NewAccessProvider(s.tenantService))
+		coreusage.RegisterNamedPlugin("tenant-usage", tenantcore.NewUsagePlugin(s.tenantService))
+		s.tenantHandler = tenantHandlers.NewHandler(s.tenantService, func() string {
+			if envSecret := strings.TrimSpace(os.Getenv("MANAGEMENT_PASSWORD")); envSecret != "" {
+				return envSecret
+			}
+			if currentCfg := s.getConfig(); currentCfg != nil && strings.TrimSpace(currentCfg.RemoteManagement.SecretKey) != "" {
+				return currentCfg.RemoteManagement.SecretKey
+			}
+			return s.localPassword
+		})
+	}
+
 	// Save initial YAML snapshot
 	s.oldConfigYaml, _ = yaml.Marshal(cfg)
 	s.applyAccessConfig(nil, cfg)
@@ -513,6 +547,12 @@ func (s *Server) Stop(ctx context.Context) error {
 	}
 	if s.tunnelHub != nil {
 		s.tunnelHub.Close()
+	}
+	if s.tenantService != nil && s.tenantOwned {
+		sdkaccess.UnregisterProvider(tenantcore.AccessProviderID)
+		if errCloseTenant := s.tenantService.Close(); errCloseTenant != nil {
+			log.WithError(errCloseTenant).Warn("failed to close tenant service")
+		}
 	}
 	if errCloseServer != nil {
 		return fmt.Errorf("failed to shutdown HTTP server: %v", errCloseServer)
