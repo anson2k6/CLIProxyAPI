@@ -83,10 +83,10 @@ func (c TenantConfig) IsEnabled() bool {
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("TENANT_ENABLED")), "true") {
 		return true
 	}
-	if strings.TrimSpace(c.Clerk.JWKSURL) != "" || strings.TrimSpace(c.Clerk.Issuer) != "" {
+	if strings.TrimSpace(c.Clerk.PublishableKey) != "" || strings.TrimSpace(c.Clerk.JWKSURL) != "" || strings.TrimSpace(c.Clerk.Issuer) != "" {
 		return true
 	}
-	if strings.TrimSpace(os.Getenv("CLERK_JWKS_URL")) != "" || strings.TrimSpace(os.Getenv("CLERK_ISSUER")) != "" {
+	if strings.TrimSpace(os.Getenv("CLERK_PUBLISHABLE_KEY")) != "" || strings.TrimSpace(os.Getenv("CLERK_JWKS_URL")) != "" || strings.TrimSpace(os.Getenv("CLERK_ISSUER")) != "" {
 		return true
 	}
 	return false

@@ -58,10 +58,41 @@ type ClerkVerifier struct {
 	fetchedAt time.Time
 }
 
+// ClerkFrontendAPIFromPublishableKey decodes the Clerk Frontend API host from a
+// Clerk publishable key (pk_test_<base64(domain$)> or pk_live_<base64(domain$)>).
+func ClerkFrontendAPIFromPublishableKey(pubKey string) string {
+	trimmed := strings.TrimSpace(pubKey)
+	var encoded string
+	switch {
+	case strings.HasPrefix(trimmed, "pk_live_"):
+		encoded = strings.TrimPrefix(trimmed, "pk_live_")
+	case strings.HasPrefix(trimmed, "pk_test_"):
+		encoded = strings.TrimPrefix(trimmed, "pk_test_")
+	default:
+		return ""
+	}
+	if encoded == "" {
+		return ""
+	}
+	decoded, errDec := base64.StdEncoding.DecodeString(encoded)
+	if errDec != nil {
+		decoded, errDec = base64.RawStdEncoding.DecodeString(encoded)
+		if errDec != nil {
+			return ""
+		}
+	}
+	return strings.TrimSuffix(strings.TrimSpace(string(decoded)), "$")
+}
+
 // NewClerkVerifier constructs a ClerkVerifier from TenantClerkConfig.
-// Returns nil if neither JWKS URL nor Issuer is configured.
+// Returns nil if neither PublishableKey, JWKS URL, nor Issuer is configured.
 func NewClerkVerifier(cfg config.TenantClerkConfig, extraAdminUserIDs []string, httpClient *http.Client) *ClerkVerifier {
 	issuer := strings.TrimRight(strings.TrimSpace(cfg.Issuer), "/")
+	if issuer == "" {
+		if frontendAPI := ClerkFrontendAPIFromPublishableKey(cfg.PublishableKey); frontendAPI != "" {
+			issuer = "https://" + frontendAPI
+		}
+	}
 	jwksURL := strings.TrimSpace(cfg.JWKSURL)
 	if jwksURL == "" && issuer != "" {
 		jwksURL = issuer + "/.well-known/jwks.json"
