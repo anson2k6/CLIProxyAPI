@@ -677,17 +677,29 @@
       return String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
     }
 
-    async function loadClerkScript(pubKey, frontendAPI) {
+    function loadScript(src, attrs = {}) {
       return new Promise((resolve, reject) => {
         const s = document.createElement("script");
         s.async = true;
         s.crossOrigin = "anonymous";
-        s.dataset.clerkPublishableKey = pubKey;
-        s.src = `https://${frontendAPI}/npm/@clerk/clerk-js@5/dist/clerk.browser.js`;
-        s.onload = () => resolve(window.Clerk);
-        s.onerror = () => reject(new Error("Failed to load ClerkJS"));
+        for (const [k, v] of Object.entries(attrs)) {
+          s.dataset[k] = v;
+        }
+        s.src = src;
+        s.onload = () => resolve();
+        s.onerror = () => reject(new Error("Failed to load " + src));
         document.head.appendChild(s);
       });
+    }
+
+    async function loadClerkScript(pubKey, frontendAPI) {
+      await Promise.all([
+        loadScript(`https://${frontendAPI}/npm/@clerk/ui@1/dist/ui.browser.js`),
+        loadScript(`https://${frontendAPI}/npm/@clerk/clerk-js@6/dist/clerk.browser.js`, {
+          clerkPublishableKey: pubKey,
+        }),
+      ]);
+      return window.Clerk;
     }
 
     async function boot() {
@@ -697,7 +709,11 @@
       if (cfg.clerk_configured && cfg.clerk_publishable_key && cfg.clerk_frontend_api) {
         try {
           const clerk = await loadClerkScript(cfg.clerk_publishable_key, cfg.clerk_frontend_api);
-          await clerk.load();
+          await clerk.load({
+            ui: {
+              ClerkUI: window.__internal_ClerkUICtor,
+            },
+          });
           state.clerk = clerk;
           if (clerk.user) {
             state.isClerkUser = true;
