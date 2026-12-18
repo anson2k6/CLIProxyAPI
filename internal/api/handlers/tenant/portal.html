@@ -338,6 +338,13 @@
           </thead>
           <tbody id="adminUsersTable"></tbody>
         </table>
+        <h3 style="margin-top:20px;">Bind Existing API Key to User</h3>
+        <div class="row">
+          <div class="field"><label>User ID</label><input id="bindKeyUserIdInput" placeholder="user_..." /></div>
+          <div class="field"><label>Key Name</label><input id="bindKeyNameInput" placeholder="e.g. primary-key" /></div>
+          <div class="field"><label>Existing API Key</label><input id="bindKeySecretInput" type="password" placeholder="sk-..." /></div>
+          <button class="btn" id="bindExistingKeyBtn">Bind Key</button>
+        </div>
       </div>
 
       <!-- Admin Plans & Subscriptions -->
@@ -628,6 +635,19 @@
         document.getElementById("newWsKeyName").value = "";
         showSecretBanner(created.key);
         await loadAdminPanels();
+      } catch (err) { showToast(err.message); }
+    });
+
+    document.getElementById("bindExistingKeyBtn").addEventListener("click", async () => {
+      try {
+        const userId = document.getElementById("bindKeyUserIdInput").value.trim();
+        const key = document.getElementById("bindKeySecretInput").value.trim();
+        const name = document.getElementById("bindKeyNameInput").value.trim() || "imported";
+        if (!userId || !key) return showToast("User ID and API Key are required");
+        await api("POST", "/v8/tenant/admin/users/" + encodeURIComponent(userId) + "/api-keys/import", { name, key });
+        document.getElementById("bindKeySecretInput").value = "";
+        showToast("API key bound to " + userId);
+        if (state.isClerkUser) await loadUserPanels();
       } catch (err) { showToast(err.message); }
     });
 

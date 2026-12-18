@@ -18,9 +18,10 @@ func NewUsagePlugin(service *Service) *UsagePlugin {
 	return &UsagePlugin{service: service}
 }
 
-// HandleUsage records token usage for requests authenticated via a tenant API key.
+// HandleUsage records request and token usage for completed, non-failed upstream calls
+// authenticated via a tenant API key.
 func (p *UsagePlugin) HandleUsage(ctx context.Context, record coreusage.Record) {
-	if p == nil || p.service == nil {
+	if p == nil || p.service == nil || record.Failed {
 		return
 	}
 	identity := IdentityFromContext(ctx)
@@ -44,7 +45,7 @@ func (p *UsagePlugin) HandleUsage(ctx context.Context, record coreusage.Record) 
 	if totalTokens <= 0 {
 		totalTokens = record.Detail.TokenBreakdown.TotalTokens
 	}
-	if errRec := p.service.RecordTokenUsage(ctx, identity, record.Model, record.Provider, inputTokens, outputTokens, totalTokens); errRec != nil {
-		log.WithError(errRec).Warn("tenant: failed to record token usage")
+	if errRec := p.service.RecordCompletedUsage(ctx, identity, record.Model, record.Provider, inputTokens, outputTokens, totalTokens); errRec != nil {
+		log.WithError(errRec).Warn("tenant: failed to record completed usage")
 	}
 }

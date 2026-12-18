@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -25,6 +26,9 @@ type Service struct {
 	defaultLimits       UserLimits
 	defaultPlanID       string
 	nowFunc             func() time.Time
+
+	rpmMu     sync.Mutex
+	rpmBursts map[string][]time.Time
 }
 
 // NewServiceFromConfig builds a Service from application configuration and environment overrides.
@@ -123,6 +127,7 @@ func NewService(store Store, clerk *ClerkVerifier, defaultLimits UserLimits, def
 		defaultLimits: defaultLimits,
 		defaultPlanID: defaultPlanID,
 		nowFunc:       time.Now,
+		rpmBursts:     make(map[string][]time.Time),
 	}
 }
 
@@ -514,24 +519,19 @@ func (s *Service) ResolveEffectiveUserLimits(ctx context.Context, userID string)
 }
 
 // CheckAndReserveRequest verifies that the caller has not exceeded their user-specific
-// or sub-key limits and records the request increment.
-// Workspace-level API keys (BypassLimits=true) skip all user limit checks and are
-// recorded strictly under workspace scope so they never count against any user's limits.
+// or sub-key limits before forwarding an inference request.
+// Workspace-level API keys (BypassLimits=true) always bypass user limit checks.
+// Persistent usage (requests + exact model/provider/tokens) is recorded by UsagePlugin
+// upon successful upstream completion so failed upstream attempts never burn user quotas;
+// an in-memory 1-minute sliding window prevents concurrent bursts from exceeding RPM.
 func (s *Service) CheckAndReserveRequest(ctx context.Context, identity *Identity) error {
 	if s == nil || s.store == nil || identity == nil {
 		return nil
 	}
-	now := s.nowFunc().UTC()
-
 	if identity.BypassLimits || identity.Scope == APIKeyScopeWorkspace {
-		// Record request count under workspace scope only (does not affect any user limits).
-		return s.store.RecordUsage(ctx, UsageEvent{
-			APIKeyID:  identity.APIKeyID,
-			Scope:     APIKeyScopeWorkspace,
-			Requests:  1,
-			Timestamp: now,
-		})
+		return nil
 	}
+	now := s.nowFunc().UTC()
 
 	// Enforce user-specific limits.
 	userLimits, errLimits := s.ResolveEffectiveUserLimits(ctx, identity.UserID)
@@ -542,6 +542,9 @@ func (s *Service) CheckAndReserveRequest(ctx context.Context, identity *Identity
 		summary, errSummary := s.store.GetUserUsageSummary(ctx, identity.UserID, now)
 		if errSummary != nil {
 			return errSummary
+		}
+		if burst := s.countRecentBursts("user:"+identity.UserID, now); burst > summary.RequestsMinute {
+			summary.RequestsMinute = burst
 		}
 		if errExceeded := checkLimits("user", userLimits, summary); errExceeded != nil {
 			return errExceeded
@@ -554,30 +557,66 @@ func (s *Service) CheckAndReserveRequest(ctx context.Context, identity *Identity
 		if errKeySummary != nil {
 			return errKeySummary
 		}
+		if burst := s.countRecentBursts("key:"+identity.APIKeyID, now); burst > keySummary.RequestsMinute {
+			keySummary.RequestsMinute = burst
+		}
 		if errExceeded := checkLimits("api_key", *key.Limits, keySummary); errExceeded != nil {
 			return errExceeded
 		}
 	}
 
-	return s.store.RecordUsage(ctx, UsageEvent{
-		UserID:    identity.UserID,
-		APIKeyID:  identity.APIKeyID,
-		Scope:     APIKeyScopeUser,
-		Requests:  1,
-		Timestamp: now,
-	})
+	s.recordBurst("user:"+identity.UserID, now)
+	s.recordBurst("key:"+identity.APIKeyID, now)
+	return nil
 }
 
-// RecordTokenUsage records completed token counts against the user or workspace key.
-func (s *Service) RecordTokenUsage(ctx context.Context, identity *Identity, model, provider string, inputTokens, outputTokens, totalTokens int64) error {
+func (s *Service) countRecentBursts(bucket string, now time.Time) int64 {
+	s.rpmMu.Lock()
+	defer s.rpmMu.Unlock()
+	if s.rpmBursts == nil {
+		return 0
+	}
+	cutoff := now.Add(-time.Minute)
+	entries := s.rpmBursts[bucket]
+	kept := entries[:0]
+	for _, ts := range entries {
+		if !ts.Before(cutoff) && !ts.After(now.Add(time.Second)) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) == 0 {
+		delete(s.rpmBursts, bucket)
+		return 0
+	}
+	s.rpmBursts[bucket] = kept
+	return int64(len(kept))
+}
+
+func (s *Service) recordBurst(bucket string, now time.Time) {
+	s.rpmMu.Lock()
+	defer s.rpmMu.Unlock()
+	if s.rpmBursts == nil {
+		s.rpmBursts = make(map[string][]time.Time)
+	}
+	cutoff := now.Add(-time.Minute)
+	entries := s.rpmBursts[bucket]
+	kept := entries[:0]
+	for _, ts := range entries {
+		if !ts.Before(cutoff) && !ts.After(now.Add(time.Second)) {
+			kept = append(kept, ts)
+		}
+	}
+	s.rpmBursts[bucket] = append(kept, now)
+}
+
+// RecordCompletedUsage records a single authoritative usage event (1 request + exact
+// model, provider, and token counts) for a completed upstream LLM call.
+func (s *Service) RecordCompletedUsage(ctx context.Context, identity *Identity, model, provider string, inputTokens, outputTokens, totalTokens int64) error {
 	if s == nil || s.store == nil || identity == nil {
 		return nil
 	}
-	if totalTokens <= 0 {
+	if totalTokens <= 0 && (inputTokens > 0 || outputTokens > 0) {
 		totalTokens = inputTokens + outputTokens
-	}
-	if totalTokens <= 0 {
-		return nil
 	}
 	scope := identity.Scope
 	userID := identity.UserID
@@ -591,12 +630,17 @@ func (s *Service) RecordTokenUsage(ctx context.Context, identity *Identity, mode
 		Scope:        scope,
 		Model:        model,
 		Provider:     provider,
-		Requests:     0,
+		Requests:     1,
 		InputTokens:  inputTokens,
 		OutputTokens: outputTokens,
 		TotalTokens:  totalTokens,
 		Timestamp:    s.nowFunc().UTC(),
 	})
+}
+
+// RecordTokenUsage is retained as an alias for RecordCompletedUsage.
+func (s *Service) RecordTokenUsage(ctx context.Context, identity *Identity, model, provider string, inputTokens, outputTokens, totalTokens int64) error {
+	return s.RecordCompletedUsage(ctx, identity, model, provider, inputTokens, outputTokens, totalTokens)
 }
 
 func checkLimits(scope string, limits UserLimits, usage UsageSummary) error {

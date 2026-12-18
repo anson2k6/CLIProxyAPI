@@ -503,6 +503,20 @@ func realtimeStandardAuthMiddleware(manager *sdkaccess.Manager) gin.HandlerFunc 
 	return accessAuthMiddleware(manager, nil, true)
 }
 
+func isNonMeteredProxyRoute(method, path string) bool {
+	if method == http.MethodGet {
+		if path == "/v1/models" || strings.HasPrefix(path, "/v1/models/") ||
+			path == "/v1beta/models" || strings.HasPrefix(path, "/v1beta/models/") ||
+			path == "/muse-code/models" || path == "/muse-code/config" {
+			return true
+		}
+	}
+	if method == http.MethodPost && path == "/v1/messages/count_tokens" {
+		return true
+	}
+	return false
+}
+
 func closeUnconsumedRequestOnAbort(c *gin.Context) {
 	if c == nil || c.Request == nil {
 		return
@@ -538,7 +552,7 @@ func accessAuthMiddleware(manager *sdkaccess.Manager, tenantSvc *tenantcore.Serv
 				if identity := tenantcore.IdentityFromAccessResult(result); identity != nil {
 					c.Set("tenantIdentity", identity)
 					reqCtx = tenantcore.WithIdentity(reqCtx, identity)
-					if tenantSvc != nil {
+					if tenantSvc != nil && !isNonMeteredProxyRoute(c.Request.Method, c.Request.URL.Path) {
 						if errLimit := tenantSvc.CheckAndReserveRequest(reqCtx, identity); errLimit != nil {
 							var limitErr *tenantcore.LimitExceededError
 							if errors.As(errLimit, &limitErr) {

@@ -202,21 +202,38 @@ func TestTenantEndToEndFlow(t *testing.T) {
 		t.Fatalf("unexpected workspace key: %+v", createdWSKey)
 	}
 
-	// 6. Proxy calls with user sub API key: 1st succeeds, 2nd is rate-limited (429).
-	r1 := doReq(http.MethodGet, "/v1/models", "Bearer "+createdUserKey.Key, nil)
-	if r1.Code != http.StatusOK {
-		t.Fatalf("1st user proxy request expected 200, got %d body=%s", r1.Code, r1.Body.String())
-	}
-	r2 := doReq(http.MethodGet, "/v1/models", "Bearer "+createdUserKey.Key, nil)
-	if r2.Code != http.StatusTooManyRequests {
-		t.Fatalf("2nd user proxy request expected 429, got %d body=%s", r2.Code, r2.Body.String())
+	// 6. Non-metered GET /v1/models authenticates user sub API key without burning request limits.
+	for i := 0; i < 3; i++ {
+		mReq := doReq(http.MethodGet, "/v1/models", "Bearer "+createdUserKey.Key, nil)
+		if mReq.Code != http.StatusOK {
+			t.Fatalf("GET /v1/models %d expected 200, got %d body=%s", i, mReq.Code, mReq.Body.String())
+		}
 	}
 
-	// 7. Proxy calls with workspace API key: always succeed and never hit user limits.
+	// 6b. Metered inference endpoint (POST /v1/chat/completions): 1st passes limit middleware, 2nd is rate-limited (429).
+	c1 := doReq(http.MethodPost, "/v1/chat/completions", "Bearer "+createdUserKey.Key, map[string]any{
+		"model":    "gpt-5",
+		"messages": []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	if c1.Code == http.StatusTooManyRequests || c1.Code == http.StatusUnauthorized {
+		t.Fatalf("1st user inference request should not be auth/rate-limited, got %d body=%s", c1.Code, c1.Body.String())
+	}
+	c2 := doReq(http.MethodPost, "/v1/chat/completions", "Bearer "+createdUserKey.Key, map[string]any{
+		"model":    "gpt-5",
+		"messages": []map[string]any{{"role": "user", "content": "hi again"}},
+	})
+	if c2.Code != http.StatusTooManyRequests {
+		t.Fatalf("2nd user inference request expected 429, got %d body=%s", c2.Code, c2.Body.String())
+	}
+
+	// 7. Proxy calls with workspace API key: always bypass user limits (never 429).
 	for i := 0; i < 3; i++ {
-		wsReq := doReq(http.MethodGet, "/v1/models", "Bearer "+createdWSKey.Key, nil)
-		if wsReq.Code != http.StatusOK {
-			t.Fatalf("workspace proxy request %d expected 200, got %d body=%s", i, wsReq.Code, wsReq.Body.String())
+		wsReq := doReq(http.MethodPost, "/v1/chat/completions", "Bearer "+createdWSKey.Key, map[string]any{
+			"model":    "gpt-5",
+			"messages": []map[string]any{{"role": "user", "content": "ws"}},
+		})
+		if wsReq.Code == http.StatusTooManyRequests || wsReq.Code == http.StatusUnauthorized {
+			t.Fatalf("workspace proxy request %d should never be limited/unauthorized, got %d body=%s", i, wsReq.Code, wsReq.Body.String())
 		}
 	}
 

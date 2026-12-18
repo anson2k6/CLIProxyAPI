@@ -213,6 +213,25 @@ func TestServiceUserKeysLimitsWorkspaceBypassAndSubscriptions(t *testing.T) {
 		t.Fatalf("expected requests_per_minute limit exceeded, got: %v", err)
 	}
 
+	// Simulate UsagePlugin recording the 2 completed requests (plus 1 failed attempt that must NOT be counted).
+	plugin := NewUsagePlugin(svc)
+	plugin.HandleUsage(WithIdentity(ctx, idA1), coreusage.Record{
+		Model:    "gpt-5",
+		Provider: "openai",
+		Failed:   true,
+		Detail:   coreusage.Detail{InputTokens: 100, OutputTokens: 0, TotalTokens: 100},
+	})
+	plugin.HandleUsage(WithIdentity(ctx, idA1), coreusage.Record{
+		Model:    "gpt-5",
+		Provider: "openai",
+		Detail:   coreusage.Detail{InputTokens: 50, OutputTokens: 50, TotalTokens: 100},
+	})
+	plugin.HandleUsage(WithIdentity(ctx, idA2), coreusage.Record{
+		Model:    "gpt-5",
+		Provider: "openai",
+		Detail:   coreusage.Detail{InputTokens: 50, OutputTokens: 50, TotalTokens: 100},
+	})
+
 	// Workspace-level API key bypasses all user limits and never increments Alice's counters.
 	wsKey, errWS := svc.CreateWorkspaceAPIKey(ctx, "admin_1", "internal-shared", nil)
 	if errWS != nil {
@@ -229,29 +248,33 @@ func TestServiceUserKeysLimitsWorkspaceBypassAndSubscriptions(t *testing.T) {
 		if err := svc.CheckAndReserveRequest(ctx, idWS); err != nil {
 			t.Fatalf("workspace key request %d should never be limited: %v", i, err)
 		}
+		plugin.HandleUsage(WithIdentity(ctx, idWS), coreusage.Record{
+			Model:    "gpt-5",
+			Provider: "openai",
+			Detail:   coreusage.Detail{InputTokens: 10, OutputTokens: 10, TotalTokens: 20},
+		})
 	}
 	aliceUsage, errAU := svc.GetUserUsageSummary(ctx, alice.ID)
 	if errAU != nil {
 		t.Fatalf("get alice usage: %v", errAU)
 	}
-	if aliceUsage.TotalRequests != 2 {
-		t.Fatalf("expected alice requests to remain 2, got %d", aliceUsage.TotalRequests)
+	if aliceUsage.TotalRequests != 2 || aliceUsage.TotalTokens != 200 {
+		t.Fatalf("expected alice requests=2 tokens=200 (failed attempt excluded), got %+v", aliceUsage)
 	}
 	wsUsage, errWSU := svc.GetWorkspaceUsageSummary(ctx)
 	if errWSU != nil {
 		t.Fatalf("get workspace usage: %v", errWSU)
 	}
-	if wsUsage.TotalRequests != 5 {
-		t.Fatalf("expected workspace requests to be 5, got %d", wsUsage.TotalRequests)
+	if wsUsage.TotalRequests != 5 || wsUsage.TotalTokens != 100 {
+		t.Fatalf("expected workspace requests=5 tokens=100, got %+v", wsUsage)
 	}
 
 	// Advance clock past 1 minute so RPM resets, then test token limit via UsagePlugin.
 	now = now.Add(2 * time.Minute)
-	plugin := NewUsagePlugin(svc)
 	plugin.HandleUsage(WithIdentity(ctx, idA1), coreusage.Record{
 		Model:    "gpt-5",
 		Provider: "openai",
-		Detail:   coreusage.Detail{InputTokens: 300, OutputTokens: 250, TotalTokens: 550},
+		Detail:   coreusage.Detail{InputTokens: 200, OutputTokens: 150, TotalTokens: 350},
 	})
 	if err := svc.CheckAndReserveRequest(ctx, idA1); !errors.As(err, &limitErr) || limitErr.Metric != "tokens_per_day" {
 		t.Fatalf("expected tokens_per_day limit exceeded, got: %v", err)
