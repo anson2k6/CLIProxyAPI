@@ -259,7 +259,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 		}
 	}
 	if s.tenantService != nil {
-		sdkaccess.RegisterProvider(tenantcore.AccessProviderID, tenantcore.NewAccessProvider(s.tenantService))
+		sdkaccess.RegisterPriorityProvider(tenantcore.AccessProviderID, tenantcore.NewAccessProvider(s.tenantService))
 		coreusage.RegisterNamedPlugin("tenant-usage", tenantcore.NewUsagePlugin(s.tenantService))
 		s.tenantHandler = tenantHandlers.NewHandler(s.tenantService, func() string {
 			if envSecret := strings.TrimSpace(os.Getenv("MANAGEMENT_PASSWORD")); envSecret != "" {

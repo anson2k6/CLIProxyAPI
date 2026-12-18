@@ -42,6 +42,28 @@ func RegisterProvider(typ string, provider Provider) {
 	registryMu.Unlock()
 }
 
+// RegisterPriorityProvider registers a pre-built provider instance at the front of the
+// evaluation order so it is checked before lower-priority providers such as config-api-key.
+func RegisterPriorityProvider(typ string, provider Provider) {
+	normalizedType := strings.TrimSpace(typ)
+	if normalizedType == "" || provider == nil {
+		return
+	}
+
+	registryMu.Lock()
+	if _, exists := registry[normalizedType]; exists {
+		for index := range order {
+			if order[index] == normalizedType {
+				order = append(order[:index], order[index+1:]...)
+				break
+			}
+		}
+	}
+	order = append([]string{normalizedType}, order...)
+	registry[normalizedType] = provider
+	registryMu.Unlock()
+}
+
 // UnregisterProvider removes a provider by type identifier.
 func UnregisterProvider(typ string) {
 	normalizedType := strings.TrimSpace(typ)
