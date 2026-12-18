@@ -2,6 +2,7 @@ package management
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -61,26 +62,89 @@ func (h *Handler) ProviderQuotas(ctx context.Context) []ProviderQuota {
 
 	var auths []*coreauth.Auth
 	for _, auth := range manager.List() {
-		if auth == nil || !isFileBackedUsageAuth(auth) {
+		if auth == nil || !isFileBackedUsageAuth(auth) || !quotaProviderSupported(auth.Provider) {
 			continue
 		}
-		switch strings.ToLower(strings.TrimSpace(auth.Provider)) {
-		case "claude", "codex", "xai", "antigravity":
-			auths = append(auths, auth)
-		}
+		auths = append(auths, auth)
 	}
 
-	out := make([]ProviderQuota, len(auths))
+	return collectProviderQuotas(len(auths), func(i int) ProviderQuota {
+		auth := auths[i]
+		cred := quotaCredential{
+			Provider:  auth.Provider,
+			Account:   quotaAccountLabel(auth),
+			Plan:      metadataStringValue(auth.Metadata, "plan_type"),
+			AccountID: metadataStringValue(auth.Metadata, "account_id"),
+			ProjectID: metadataStringValue(auth.Metadata, "project_id"),
+			Disabled:  auth.Disabled || auth.Status == coreauth.StatusDisabled,
+		}
+		return fetchProviderQuota(cred, func(req quotaRequest) (int, []byte, error) {
+			token, errToken := h.resolveTokenForAuth(ctx, auth, "")
+			if token == "" {
+				if errToken != nil {
+					log.WithError(errToken).Debugf("provider quota: token resolution failed for %s", cred.Provider)
+				}
+				return 0, nil, errQuotaTokenUnavailable
+			}
+			headers := make(map[string]string, len(req.Headers))
+			for k, v := range req.Headers {
+				headers[k] = strings.ReplaceAll(v, quotaTokenPlaceholder, token)
+			}
+			resp, body, errCall := h.doAPICallRequest(ctx, auth, "", req.Method, req.URL, headers, req.Data)
+			if errCall != nil {
+				return 0, nil, errCall
+			}
+			return resp.StatusCode, body, nil
+		})
+	})
+}
+
+// quotaTokenPlaceholder is substituted with the credential's access token, matching the
+// management api-call "$TOKEN$" convention so the same request works locally and remotely.
+const quotaTokenPlaceholder = "$TOKEN$"
+
+var errQuotaTokenUnavailable = errors.New("credential token unavailable")
+
+// quotaCredential is the provider-agnostic view of one upstream credential.
+type quotaCredential struct {
+	Provider  string
+	Account   string
+	Plan      string
+	AccountID string
+	ProjectID string
+	Disabled  bool
+}
+
+// quotaRequest is one provider quota request with "$TOKEN$" placeholders in headers.
+type quotaRequest struct {
+	Method  string
+	URL     string
+	Headers map[string]string
+	Data    string
+}
+
+// quotaExecutor performs a quotaRequest and returns the provider status code and body.
+type quotaExecutor func(req quotaRequest) (int, []byte, error)
+
+func quotaProviderSupported(provider string) bool {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "claude", "codex", "xai", "antigravity":
+		return true
+	}
+	return false
+}
+
+func collectProviderQuotas(n int, fetch func(i int) ProviderQuota) []ProviderQuota {
+	out := make([]ProviderQuota, n)
 	var wg sync.WaitGroup
-	for i, auth := range auths {
+	for i := 0; i < n; i++ {
 		wg.Add(1)
-		go func(i int, auth *coreauth.Auth) {
+		go func(i int) {
 			defer wg.Done()
-			out[i] = h.providerQuotaForAuth(ctx, auth)
-		}(i, auth)
+			out[i] = fetch(i)
+		}(i)
 	}
 	wg.Wait()
-
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Provider != out[j].Provider {
 			return out[i].Provider < out[j].Provider
@@ -90,76 +154,80 @@ func (h *Handler) ProviderQuotas(ctx context.Context) []ProviderQuota {
 	return out
 }
 
-func (h *Handler) providerQuotaForAuth(ctx context.Context, auth *coreauth.Auth) ProviderQuota {
-	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
+func buildQuotaRequest(cred quotaCredential) (quotaRequest, error) {
+	req := quotaRequest{
+		Method:  http.MethodGet,
+		Headers: map[string]string{"Authorization": "Bearer " + quotaTokenPlaceholder},
+	}
+	switch strings.ToLower(strings.TrimSpace(cred.Provider)) {
+	case "claude":
+		req.URL = claudeQuotaURL
+		req.Headers["User-Agent"] = claudeQuotaUserAgent
+		req.Headers["Accept"] = "application/json"
+		req.Headers["anthropic-beta"] = "oauth-2025-04-20"
+	case "codex":
+		req.URL = codexQuotaURL
+		req.Headers["User-Agent"] = codexQuotaUserAgent
+		req.Headers["Content-Type"] = "application/json"
+		if cred.AccountID != "" {
+			req.Headers["Chatgpt-Account-Id"] = cred.AccountID
+		}
+	case "xai":
+		req.URL = xaiQuotaURL
+		req.Headers["x-xai-token-auth"] = "xai-grok-cli"
+		req.Headers["x-grok-client-version"] = xaiQuotaVersion
+		req.Headers["accept"] = "*/*"
+		req.Headers["user-agent"] = "grok-pager/" + xaiQuotaVersion + " grok-shell/" + xaiQuotaVersion + " (macos; aarch64)"
+	case "antigravity":
+		if cred.ProjectID == "" {
+			return quotaRequest{}, errors.New("missing project_id")
+		}
+		body, errMarshal := json.Marshal(map[string]string{"project": cred.ProjectID})
+		if errMarshal != nil {
+			return quotaRequest{}, errors.New("failed to build request")
+		}
+		req.Method = http.MethodPost
+		req.URL = antigravityQuotaURL
+		req.Data = string(body)
+		req.Headers["Content-Type"] = "application/json"
+		req.Headers["User-Agent"] = antigravityQuotaUA
+	default:
+		return quotaRequest{}, errors.New("unsupported provider")
+	}
+	return req, nil
+}
+
+// fetchProviderQuota builds the provider request for cred, runs it with exec and parses
+// the provider-reported windows.
+func fetchProviderQuota(cred quotaCredential, exec quotaExecutor) ProviderQuota {
+	provider := strings.ToLower(strings.TrimSpace(cred.Provider))
 	quota := ProviderQuota{
 		Provider: provider,
-		Account:  quotaAccountLabel(auth),
-		Plan:     metadataStringValue(auth.Metadata, "plan_type"),
-		Disabled: auth.Disabled || auth.Status == coreauth.StatusDisabled,
+		Account:  cred.Account,
+		Plan:     cred.Plan,
+		Disabled: cred.Disabled,
 		Windows:  []ProviderQuotaWindow{},
 	}
 	if quota.Disabled {
 		return quota
 	}
-
-	token, errToken := h.resolveTokenForAuth(ctx, auth, "")
-	if token == "" {
-		if errToken != nil {
-			log.WithError(errToken).Debugf("provider quota: token resolution failed for %s", provider)
-		}
-		quota.Error = "credential token unavailable"
+	req, errBuild := buildQuotaRequest(cred)
+	if errBuild != nil {
+		quota.Error = errBuild.Error()
 		return quota
 	}
-
-	method := http.MethodGet
-	var url, data string
-	headers := map[string]string{"Authorization": "Bearer " + token}
-	switch provider {
-	case "claude":
-		url = claudeQuotaURL
-		headers["User-Agent"] = claudeQuotaUserAgent
-		headers["Accept"] = "application/json"
-		headers["anthropic-beta"] = "oauth-2025-04-20"
-	case "codex":
-		url = codexQuotaURL
-		headers["User-Agent"] = codexQuotaUserAgent
-		headers["Content-Type"] = "application/json"
-		if accountID := metadataStringValue(auth.Metadata, "account_id"); accountID != "" {
-			headers["Chatgpt-Account-Id"] = accountID
-		}
-	case "xai":
-		url = xaiQuotaURL
-		headers["x-xai-token-auth"] = "xai-grok-cli"
-		headers["x-grok-client-version"] = xaiQuotaVersion
-		headers["accept"] = "*/*"
-		headers["user-agent"] = "grok-pager/" + xaiQuotaVersion + " grok-shell/" + xaiQuotaVersion + " (macos; aarch64)"
-	case "antigravity":
-		projectID := metadataStringValue(auth.Metadata, "project_id")
-		if projectID == "" {
-			quota.Error = "missing project_id"
-			return quota
-		}
-		body, errMarshal := json.Marshal(map[string]string{"project": projectID})
-		if errMarshal != nil {
-			quota.Error = "failed to build request"
-			return quota
-		}
-		method = http.MethodPost
-		url = antigravityQuotaURL
-		data = string(body)
-		headers["Content-Type"] = "application/json"
-		headers["User-Agent"] = antigravityQuotaUA
-	}
-
-	resp, respBody, errCall := h.doAPICallRequest(ctx, auth, "", method, url, headers, data)
+	status, respBody, errCall := exec(req)
 	if errCall != nil {
-		log.WithError(errCall).Debugf("provider quota: request failed for %s", provider)
-		quota.Error = "request to provider failed"
+		if errors.Is(errCall, errQuotaTokenUnavailable) {
+			quota.Error = errQuotaTokenUnavailable.Error()
+		} else {
+			log.WithError(errCall).Debugf("provider quota: request failed for %s", provider)
+			quota.Error = "request to provider failed"
+		}
 		return quota
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		quota.Error = fmt.Sprintf("provider returned HTTP %d", resp.StatusCode)
+	if status < 200 || status >= 300 {
+		quota.Error = fmt.Sprintf("provider returned HTTP %d", status)
 		return quota
 	}
 
