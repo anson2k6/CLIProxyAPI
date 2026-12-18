@@ -25,6 +25,8 @@ const (
 type Handler struct {
 	service            *tenantcore.Service
 	managementSecretFn func() string
+	quotaSource        ProviderQuotaSource
+	quotaCache         providerQuotaCache
 }
 
 // NewHandler constructs a tenant HTTP handler.
@@ -57,6 +59,7 @@ func (h *Handler) RegisterRoutes(router gin.IRouter) {
 		me.DELETE("/api-keys/:id", h.RevokeMyAPIKey)
 		me.GET("/usage", h.GetMyUsage)
 		me.GET("/subscription", h.GetMySubscription)
+		me.GET("/provider-quota", h.GetMyProviderQuota)
 	}
 
 	// Workspace-level API keys (bypass user limits) — accessible by Clerk admins or management secret.
@@ -74,6 +77,7 @@ func (h *Handler) RegisterRoutes(router gin.IRouter) {
 	admin.Use(h.adminAuthMiddleware())
 	{
 		admin.GET("/users", h.ListUsers)
+		admin.GET("/provider-quota", h.GetAdminProviderQuota)
 		admin.PUT("/users/:user_id/limits", h.UpdateUserLimits)
 		admin.PUT("/users/:user_id/disabled", h.SetUserDisabled)
 		admin.POST("/users/:user_id/api-keys/import", h.ImportUserAPIKey)

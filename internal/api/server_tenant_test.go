@@ -16,6 +16,7 @@ import (
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/management"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	tenantcore "github.com/router-for-me/CLIProxyAPI/v8/internal/tenant"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
@@ -286,6 +287,43 @@ func TestTenantEndToEndFlow(t *testing.T) {
 	revokedReq := doReq(http.MethodGet, "/v1/models", "Bearer "+createdUserKey.Key, nil)
 	if revokedReq.Code != http.StatusUnauthorized {
 		t.Fatalf("revoked key expected 401, got %d body=%s", revokedReq.Code, revokedReq.Body.String())
+	}
+
+	// 10. Live provider quota: members see masked account names, admins see real ones.
+	used := 39.0
+	fetches := 0
+	srv.tenantHandler.SetProviderQuotaSource(func(context.Context) []management.ProviderQuota {
+		fetches++
+		return []management.ProviderQuota{{
+			Provider: "claude",
+			Account:  "owner@sudosapient.dev",
+			Windows:  []management.ProviderQuotaWindow{{Label: "Weekly", UsedPercent: &used}},
+		}}
+	})
+	type quotaResp struct {
+		Accounts []management.ProviderQuota `json:"accounts"`
+	}
+	memberQuotaRec := doReq(http.MethodGet, "/v8/tenant/me/provider-quota", "Bearer "+userJWT, nil)
+	var memberQuota quotaResp
+	if memberQuotaRec.Code != http.StatusOK || json.Unmarshal(memberQuotaRec.Body.Bytes(), &memberQuota) != nil {
+		t.Fatalf("member provider quota status=%d body=%s", memberQuotaRec.Code, memberQuotaRec.Body.String())
+	}
+	if len(memberQuota.Accounts) != 1 || memberQuota.Accounts[0].Account != "Claude account 1" || *memberQuota.Accounts[0].Windows[0].UsedPercent != 39 {
+		t.Fatalf("member provider quota = %s", memberQuotaRec.Body.String())
+	}
+	adminQuotaRec := doReq(http.MethodGet, "/v8/tenant/admin/provider-quota", "Bearer "+adminJWT, nil)
+	var adminQuota quotaResp
+	if adminQuotaRec.Code != http.StatusOK || json.Unmarshal(adminQuotaRec.Body.Bytes(), &adminQuota) != nil {
+		t.Fatalf("admin provider quota status=%d body=%s", adminQuotaRec.Code, adminQuotaRec.Body.String())
+	}
+	if len(adminQuota.Accounts) != 1 || adminQuota.Accounts[0].Account != "owner@sudosapient.dev" {
+		t.Fatalf("admin provider quota = %s", adminQuotaRec.Body.String())
+	}
+	if fetches != 1 {
+		t.Fatalf("provider quota should be cached between requests, fetches=%d", fetches)
+	}
+	if rec := doReq(http.MethodGet, "/v8/tenant/admin/provider-quota", "Bearer "+userJWT, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("member on admin provider quota expected 403, got %d", rec.Code)
 	}
 
 	// Verify Stop succeeds cleanly.

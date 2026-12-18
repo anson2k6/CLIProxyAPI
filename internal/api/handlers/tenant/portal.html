@@ -251,7 +251,8 @@
       </div>
 
       <div class="tabs" id="tabBar">
-        <button class="tab active" data-tab="my-keys" id="tabMyKeys">My API Keys</button>
+        <button class="tab active" data-tab="provider-quota" id="tabProviderQuota">Provider Quota</button>
+        <button class="tab" data-tab="my-keys" id="tabMyKeys">My API Keys</button>
         <button class="tab" data-tab="my-usage" id="tabMyUsage">Usage &amp; Limits</button>
         <button class="tab" data-tab="my-sub" id="tabMySub">Subscription</button>
         <button class="tab hidden" data-tab="ws-keys" id="tabWsKeys">Workspace Keys</button>
@@ -259,8 +260,20 @@
         <button class="tab hidden" data-tab="admin-plans" id="tabAdminPlans">Plans &amp; Subscriptions</button>
       </div>
 
+      <!-- Live provider quota -->
+      <div class="card tab-panel" id="panel-provider-quota">
+        <h2>Provider Quota</h2>
+        <p class="muted">Live values reported by each provider for the upstream accounts behind this proxy (refreshed at most once a minute). <span id="providerQuotaFetchedAt"></span></p>
+        <table>
+          <thead>
+            <tr><th>Provider</th><th>Account</th><th>Plan</th><th>Window</th><th>Used</th><th>Resets</th></tr>
+          </thead>
+          <tbody id="providerQuotaTable"><tr><td colspan="6" class="muted">Loading…</td></tr></tbody>
+        </table>
+      </div>
+
       <!-- My API Keys -->
-      <div class="card tab-panel" id="panel-my-keys">
+      <div class="card tab-panel hidden" id="panel-my-keys">
         <h2>My Sub API Keys</h2>
         <p class="muted">Keys created here are tied to your account and count toward your user-specific limits.</p>
         <div class="grid" id="myKeysUsageSummary"></div>
@@ -286,7 +299,7 @@
       <!-- My Usage & Limits -->
       <div class="card tab-panel hidden" id="panel-my-usage">
         <h2>My Usage &amp; Effective Limits</h2>
-        <p class="muted">Rolling UTC usage counters across all of your sub API keys (workspace keys are excluded).</p>
+        <p class="muted">Counted by this server from completed requests made with your sub API keys, using the token counts each provider returns (workspace keys are excluded). Limits appear only when an admin sets them.</p>
         <div class="grid" id="myUsageGrid"></div>
         <h3 style="margin-top:16px;">Usage by Sub API Key</h3>
         <table>
@@ -408,7 +421,47 @@
       setTimeout(() => el.classList.remove("show"), 3200);
     }
 
-    function fmtLimit(val) { return !val || val <= 0 ? "∞" : val.toLocaleString(); }
+    function fmtLimit(val) { return !val || val <= 0 ? "No limit set" : "Limit: " + val.toLocaleString(); }
+    function usageStat(label, used, limit) {
+      return `<div class="stat"><div class="label">${label}</div><div class="value">${(used || 0).toLocaleString()}</div><div class="sub">${fmtLimit(limit)}</div></div>`;
+    }
+    const providerNames = { claude: "Claude", codex: "Codex", xai: "Grok", antigravity: "Antigravity" };
+
+    async function loadProviderQuota() {
+      const tbody = document.getElementById("providerQuotaTable");
+      try {
+        const path = state.isClerkUser ? "/v8/tenant/me/provider-quota" : "/v8/tenant/admin/provider-quota";
+        const data = await api("GET", path);
+        document.getElementById("providerQuotaFetchedAt").textContent = data.fetched_at ? "Last fetched " + fmtDate(data.fetched_at) + "." : "";
+        const rows = [];
+        for (const a of (data.accounts || [])) {
+          const provider = escapeHtml(providerNames[a.provider] || a.provider);
+          const account = escapeHtml(a.account || "");
+          const plan = escapeHtml(a.plan || "—");
+          if (a.disabled) {
+            rows.push(`<tr><td>${provider}</td><td>${account}</td><td>${plan}</td><td colspan="3"><span class="badge amber">Disabled</span></td></tr>`);
+            continue;
+          }
+          if (a.error) {
+            rows.push(`<tr><td>${provider}</td><td>${account}</td><td>${plan}</td><td colspan="3"><span class="badge red">${escapeHtml(a.error)}</span></td></tr>`);
+            continue;
+          }
+          if (!a.windows || a.windows.length === 0) {
+            rows.push(`<tr><td>${provider}</td><td>${account}</td><td>${plan}</td><td colspan="3" class="muted">Provider reported no usage windows</td></tr>`);
+            continue;
+          }
+          for (const w of a.windows) {
+            const pct = typeof w.used_percent === "number" ? w.used_percent : null;
+            const pctText = pct === null ? "—" : (Math.round(pct * 10) / 10) + "%";
+            const color = pct === null ? "" : pct >= 90 ? "red" : pct >= 75 ? "amber" : "green";
+            rows.push(`<tr><td>${provider}</td><td>${account}</td><td>${plan}</td><td>${escapeHtml(w.label)}</td><td>${color ? `<span class="badge ${color}">${pctText}</span>` : pctText}</td><td>${fmtDate(w.resets_at)}</td></tr>`);
+          }
+        }
+        tbody.innerHTML = rows.length ? rows.join("") : '<tr><td colspan="6" class="muted">No upstream provider accounts are configured on this server.</td></tr>';
+      } catch (err) {
+        tbody.innerHTML = `<tr><td colspan="6"><span class="badge red">${escapeHtml(err.message)}</span></td></tr>`;
+      }
+    }
     function fmtDate(val) { return val ? new Date(val).toLocaleString() : "—"; }
 
     async function getAuthHeaders() {
@@ -486,13 +539,12 @@
 
       const u = usageData.usage || me.usage || {};
       const l = usageData.effective_limits || me.effective_limits || {};
-      const usageCardsHtml = `
-        <div class="stat"><div class="label">Requests / Min</div><div class="value">${u.requests_minute || 0} / ${fmtLimit(l.requests_per_minute)}</div></div>
-        <div class="stat"><div class="label">Requests / Day</div><div class="value">${u.requests_day || 0} / ${fmtLimit(l.requests_per_day)}</div></div>
-        <div class="stat"><div class="label">Requests / Month</div><div class="value">${u.requests_month || 0} / ${fmtLimit(l.requests_per_month)}</div></div>
-        <div class="stat"><div class="label">Tokens / Day</div><div class="value">${(u.tokens_day || 0).toLocaleString()} / ${fmtLimit(l.tokens_per_day)}</div></div>
-        <div class="stat"><div class="label">Tokens / Month</div><div class="value">${(u.tokens_month || 0).toLocaleString()} / ${fmtLimit(l.tokens_per_month)}</div></div>
-      `;
+      const usageCardsHtml =
+        usageStat("Requests / Min", u.requests_minute, l.requests_per_minute) +
+        usageStat("Requests / Day", u.requests_day, l.requests_per_day) +
+        usageStat("Requests / Month", u.requests_month, l.requests_per_month) +
+        usageStat("Tokens / Day", u.tokens_day, l.tokens_per_day) +
+        usageStat("Tokens / Month", u.tokens_month, l.tokens_per_month);
       document.getElementById("myUsageGrid").innerHTML = usageCardsHtml;
       document.getElementById("myKeysUsageSummary").innerHTML = usageCardsHtml;
 
@@ -615,8 +667,8 @@
       if (state.isAdmin) {
         ["tabWsKeys", "tabAdminUsers", "tabAdminPlans"].forEach(id => document.getElementById(id).classList.remove("hidden"));
         await loadAdminPanels();
-        if (!state.isClerkUser) switchTab("ws-keys");
       }
+      await loadProviderQuota();
     }
 
     document.getElementById("createUserKeyBtn").addEventListener("click", async () => {

@@ -141,7 +141,6 @@ func (h *Handler) APICall(c *gin.Context) {
 		reqHeaders = map[string]string{}
 	}
 
-	var hostOverride string
 	var token string
 	var tokenResolved bool
 	var tokenErr error
@@ -188,18 +187,52 @@ func (h *Handler) APICall(c *gin.Context) {
 		body.Data = strings.ReplaceAll(body.Data, "$TOKEN$", replacement)
 	}
 
-	var requestBody io.Reader
-	if body.Data != "" {
-		requestBody = strings.NewReader(body.Data)
-	}
-
-	req, errNewRequest := http.NewRequestWithContext(c.Request.Context(), method, urlStr, requestBody)
-	if errNewRequest != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "failed to build request"})
+	resp, respBody, errCall := h.doAPICallRequest(c.Request.Context(), auth, requestProxyURL, method, urlStr, reqHeaders, body.Data)
+	if errCall != nil {
+		var buildErr *apiCallBuildError
+		if errors.As(errCall, &buildErr) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "failed to build request"})
+			return
+		}
+		if errors.Is(errCall, errAPICallRead) {
+			c.JSON(http.StatusBadGateway, gin.H{"error": "failed to read response"})
+			return
+		}
+		log.WithError(errCall).Debug("management APICall request failed")
+		c.JSON(http.StatusBadGateway, gin.H{"error": "request failed"})
 		return
 	}
 
-	for key, value := range reqHeaders {
+	c.JSON(http.StatusOK, apiCallResponse{
+		StatusCode: resp.StatusCode,
+		Header:     resp.Header,
+		Body:       string(respBody),
+	})
+}
+
+type apiCallBuildError struct{ err error }
+
+func (e *apiCallBuildError) Error() string { return "failed to build request: " + e.err.Error() }
+func (e *apiCallBuildError) Unwrap() error { return e.err }
+
+var errAPICallRead = errors.New("failed to read response")
+
+// doAPICallRequest performs one outbound request on behalf of a credential using the
+// same proxy selection and timeout as the management APICall endpoint. Header values
+// must already have any token placeholders resolved.
+func (h *Handler) doAPICallRequest(ctx context.Context, auth *coreauth.Auth, requestProxyURL, method, urlStr string, headers map[string]string, data string) (*http.Response, []byte, error) {
+	var requestBody io.Reader
+	if data != "" {
+		requestBody = strings.NewReader(data)
+	}
+
+	req, errNewRequest := http.NewRequestWithContext(ctx, method, urlStr, requestBody)
+	if errNewRequest != nil {
+		return nil, nil, &apiCallBuildError{err: errNewRequest}
+	}
+
+	var hostOverride string
+	for key, value := range headers {
 		if strings.EqualFold(key, "host") {
 			hostOverride = strings.TrimSpace(value)
 			continue
@@ -217,9 +250,7 @@ func (h *Handler) APICall(c *gin.Context) {
 
 	resp, errDo := httpClient.Do(req)
 	if errDo != nil {
-		log.WithError(errDo).Debug("management APICall request failed")
-		c.JSON(http.StatusBadGateway, gin.H{"error": "request failed"})
-		return
+		return nil, nil, errDo
 	}
 	defer func() {
 		if errClose := resp.Body.Close(); errClose != nil {
@@ -229,15 +260,9 @@ func (h *Handler) APICall(c *gin.Context) {
 
 	respBody, errReadAll := io.ReadAll(resp.Body)
 	if errReadAll != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": "failed to read response"})
-		return
+		return nil, nil, errAPICallRead
 	}
-
-	c.JSON(http.StatusOK, apiCallResponse{
-		StatusCode: resp.StatusCode,
-		Header:     resp.Header,
-		Body:       string(respBody),
-	})
+	return resp, respBody, nil
 }
 
 func firstNonEmptyString(values ...*string) string {
