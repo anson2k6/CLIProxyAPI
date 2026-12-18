@@ -70,6 +70,8 @@ func TestTenantEndToEndFlow(t *testing.T) {
 	}, nil, jwksSrv.Client())
 	svc := tenantcore.NewService(store, verifier, tenantcore.UserLimits{}, tenantcore.DefaultPlanID)
 	svc.SetNowFunc(func() time.Time { return now })
+	// pk_test_ + base64("clerk.sudosapient.test$")
+	svc.SetClerkPublishableKey("pk_test_" + base64.StdEncoding.EncodeToString([]byte("clerk.sudosapient.test$")))
 
 	cfg := &config.Config{
 		Port: 0,
@@ -114,6 +116,28 @@ func TestTenantEndToEndFlow(t *testing.T) {
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		return rec
+	}
+
+	// 0. Embedded /portal UI and public /v8/tenant/config endpoint work without auth.
+	portalRec := doReq(http.MethodGet, "/portal", "", nil)
+	if portalRec.Code != http.StatusOK || !bytes.Contains(portalRec.Body.Bytes(), []byte("CLIProxyAPI Portal")) {
+		t.Fatalf("GET /portal status=%d bodyLen=%d", portalRec.Code, portalRec.Body.Len())
+	}
+	cfgRec := doReq(http.MethodGet, "/v8/tenant/config", "", nil)
+	if cfgRec.Code != http.StatusOK {
+		t.Fatalf("GET /v8/tenant/config status=%d body=%s", cfgRec.Code, cfgRec.Body.String())
+	}
+	var pubCfg struct {
+		Enabled             bool   `json:"enabled"`
+		ClerkConfigured     bool   `json:"clerk_configured"`
+		ClerkFrontendAPI    string `json:"clerk_frontend_api"`
+		ClerkPublishableKey string `json:"clerk_publishable_key"`
+	}
+	if err := json.Unmarshal(cfgRec.Body.Bytes(), &pubCfg); err != nil {
+		t.Fatalf("unmarshal /v8/tenant/config: %v", err)
+	}
+	if !pubCfg.Enabled || !pubCfg.ClerkConfigured || pubCfg.ClerkFrontendAPI != "clerk.sudosapient.test" {
+		t.Fatalf("unexpected /v8/tenant/config response: %+v", pubCfg)
 	}
 
 	// 1. Clerk-authenticated user calls /v8/tenant/me -> auto-provisioned with default subscription.

@@ -29,6 +29,10 @@ type TenantConfig struct {
 
 // TenantClerkConfig holds Clerk JWT verification and admin role settings.
 type TenantClerkConfig struct {
+	// PublishableKey is the public Clerk publishable key (pk_test_... / pk_live_...)
+	// used by the embedded /portal web UI. Falls back to CLERK_PUBLISHABLE_KEY.
+	PublishableKey string `yaml:"publishable-key" json:"publishable-key"`
+
 	// JWKSURL is the Clerk JWKS endpoint URL (e.g. https://<domain>/.well-known/jwks.json).
 	// Falls back to CLERK_JWKS_URL or "<issuer>/.well-known/jwks.json".
 	JWKSURL string `yaml:"jwks-url" json:"jwks-url"`

@@ -19,11 +19,12 @@ import (
 // Service orchestrates Clerk authentication, user/workspace API keys,
 // user-specific limit enforcement, usage attribution, and per-user subscriptions.
 type Service struct {
-	store         Store
-	clerk         *ClerkVerifier
-	defaultLimits UserLimits
-	defaultPlanID string
-	nowFunc       func() time.Time
+	store               Store
+	clerk               *ClerkVerifier
+	clerkPublishableKey string
+	defaultLimits       UserLimits
+	defaultPlanID       string
+	nowFunc             func() time.Time
 }
 
 // NewServiceFromConfig builds a Service from application configuration and environment overrides.
@@ -35,6 +36,9 @@ func NewServiceFromConfig(ctx context.Context, cfg *config.Config) (*Service, er
 
 	// Resolve Clerk configuration with env fallbacks.
 	clerkCfg := tenantCfg.Clerk
+	if strings.TrimSpace(clerkCfg.PublishableKey) == "" {
+		clerkCfg.PublishableKey = strings.TrimSpace(os.Getenv("CLERK_PUBLISHABLE_KEY"))
+	}
 	if strings.TrimSpace(clerkCfg.JWKSURL) == "" {
 		clerkCfg.JWKSURL = strings.TrimSpace(os.Getenv("CLERK_JWKS_URL"))
 	}
@@ -100,6 +104,7 @@ func NewServiceFromConfig(ctx context.Context, cfg *config.Config) (*Service, er
 	}
 
 	svc := NewService(store, clerkVerifier, defaultLimits, defaultPlanID)
+	svc.SetClerkPublishableKey(clerkCfg.PublishableKey)
 	if errSeed := svc.ensureDefaultPlan(ctx); errSeed != nil {
 		_ = store.Close()
 		return nil, errSeed
@@ -145,6 +150,21 @@ func (s *Service) Clerk() *ClerkVerifier {
 		return nil
 	}
 	return s.clerk
+}
+
+// SetClerkPublishableKey sets the public Clerk publishable key exposed to the embedded /portal UI.
+func (s *Service) SetClerkPublishableKey(key string) {
+	if s != nil {
+		s.clerkPublishableKey = strings.TrimSpace(key)
+	}
+}
+
+// ClerkPublishableKey returns the public Clerk publishable key (pk_test_... / pk_live_...).
+func (s *Service) ClerkPublishableKey() string {
+	if s == nil {
+		return ""
+	}
+	return s.clerkPublishableKey
 }
 
 func (s *Service) ensureDefaultPlan(ctx context.Context) error {

@@ -1570,10 +1570,11 @@ plugins:
 # Multi-tenant authentication (Clerk), user sub API keys, workspace-level API keys,
 # user-specific limits, and per-user subscription scaffolding.
 # Can also be configured via environment variables:
-#   TENANT_ENABLED=true, CLERK_JWKS_URL, CLERK_ISSUER, CLERK_ADMIN_USER_IDS, TENANT_POSTGRES_DSN
+#   TENANT_ENABLED=true, CLERK_PUBLISHABLE_KEY, CLERK_JWKS_URL, CLERK_ISSUER, CLERK_ADMIN_USER_IDS, TENANT_POSTGRES_DSN
 # tenant:
 #   enabled: false
 #   clerk:
+#     publishable-key: ""       # pk_test_... or pk_live_... (used by embedded /portal UI)
 #     jwks-url: ""              # e.g. https://your-clerk-domain/.well-known/jwks.json
 #     issuer: ""                # e.g. https://your-clerk-domain
 #     authorized-parties: []    # optional allowed azp origins
