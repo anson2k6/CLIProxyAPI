@@ -51,6 +51,7 @@ func (h *Handler) RegisterRoutes(router gin.IRouter) {
 	me.Use(h.clerkAuthMiddleware())
 	{
 		me.GET("", h.GetMe)
+		me.PUT("/profile", h.UpdateMyProfile)
 		me.GET("/api-keys", h.ListMyAPIKeys)
 		me.POST("/api-keys", h.CreateMyAPIKey)
 		me.DELETE("/api-keys/:id", h.RevokeMyAPIKey)
@@ -205,6 +206,29 @@ func (h *Handler) GetMe(c *gin.Context) {
 		"subscription":     sub,
 		"plan":             plan,
 	})
+}
+
+type updateProfileRequest struct {
+	Email string `json:"email"`
+}
+
+func (h *Handler) UpdateMyProfile(c *gin.Context) {
+	claims := claimsFromContext(c)
+	if claims == nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	var req updateProfileRequest
+	if errDecode := decodeJSON(c.Request.Body, &req); errDecode != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+	user, errUpdate := h.service.UpdateUserEmail(c.Request.Context(), claims.Subject, req.Email)
+	if errUpdate != nil {
+		writeServiceError(c, errUpdate)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"user": user})
 }
 
 func (h *Handler) ListMyAPIKeys(c *gin.Context) {

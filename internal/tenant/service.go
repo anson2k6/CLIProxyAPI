@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -96,11 +97,11 @@ func NewServiceFromConfig(ctx context.Context, cfg *config.Config) (*Service, er
 	}
 
 	defaultLimits := UserLimits{
-		RequestsPerMinute: tenantCfg.DefaultLimits.RequestsPerMinute,
-		RequestsPerDay:    tenantCfg.DefaultLimits.RequestsPerDay,
-		RequestsPerMonth:  tenantCfg.DefaultLimits.RequestsPerMonth,
-		TokensPerDay:      tenantCfg.DefaultLimits.TokensPerDay,
-		TokensPerMonth:    tenantCfg.DefaultLimits.TokensPerMonth,
+		RequestsPerMinute: envInt64OrDefault("TENANT_DEFAULT_RPM", tenantCfg.DefaultLimits.RequestsPerMinute),
+		RequestsPerDay:    envInt64OrDefault("TENANT_DEFAULT_RPD", tenantCfg.DefaultLimits.RequestsPerDay),
+		RequestsPerMonth:  envInt64OrDefault("TENANT_DEFAULT_RPMO", tenantCfg.DefaultLimits.RequestsPerMonth),
+		TokensPerDay:      envInt64OrDefault("TENANT_DEFAULT_TPD", tenantCfg.DefaultLimits.TokensPerDay),
+		TokensPerMonth:    envInt64OrDefault("TENANT_DEFAULT_TPMO", tenantCfg.DefaultLimits.TokensPerMonth),
 	}
 	defaultPlanID := strings.TrimSpace(tenantCfg.DefaultPlanID)
 	if defaultPlanID == "" {
@@ -248,6 +249,35 @@ func (s *Service) EnsureUserSubscription(ctx context.Context, userID string) (*U
 		CreatedAt: now,
 		UpdatedAt: now,
 	})
+}
+
+// UpdateUserEmail updates the stored email address for userID.
+func (s *Service) UpdateUserEmail(ctx context.Context, userID, email string) (*User, error) {
+	email = strings.TrimSpace(email)
+	if strings.TrimSpace(userID) == "" || email == "" {
+		return nil, fmt.Errorf("%w: user_id and email are required", ErrInvalidArgument)
+	}
+	now := s.nowFunc().UTC()
+	return s.store.UpsertUser(ctx, &User{
+		ID:        strings.TrimSpace(userID),
+		Email:     email,
+		CreatedAt: now,
+		UpdatedAt: now,
+	})
+}
+
+func envInt64OrDefault(envKey string, fallback int64) int64 {
+	if fallback > 0 {
+		return fallback
+	}
+	raw := strings.TrimSpace(os.Getenv(envKey))
+	if raw == "" {
+		return fallback
+	}
+	if parsed, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil && parsed > 0 {
+		return parsed
+	}
+	return fallback
 }
 
 // GetUser retrieves a user by ID.

@@ -456,10 +456,14 @@
     });
 
     async function loadUserPanels() {
+      const clerkEmail = state.clerk?.user?.primaryEmailAddress?.emailAddress || "";
+      if (clerkEmail) {
+        await api("PUT", "/v8/tenant/me/profile", { email: clerkEmail }).catch(() => {});
+      }
       const me = await api("GET", "/v8/tenant/me");
       state.me = me;
       state.isAdmin = !!me.is_admin;
-      document.getElementById("userLabel").textContent = me.user.email || me.user.id;
+      document.getElementById("userLabel").textContent = me.user.email || clerkEmail || me.user.id;
       document.getElementById("modeBadge").textContent = state.isAdmin ? "Clerk Admin" : "Clerk User";
 
       const keysData = await api("GET", "/v8/tenant/me/api-keys");

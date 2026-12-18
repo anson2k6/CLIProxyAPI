@@ -8,6 +8,7 @@ import (
 
 	configaccess "github.com/router-for-me/CLIProxyAPI/v8/internal/access/config_access"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	tenantcore "github.com/router-for-me/CLIProxyAPI/v8/internal/tenant"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	log "github.com/sirupsen/logrus"
 )
@@ -22,7 +23,7 @@ func ReconcileProviders(oldCfg, newCfg *config.Config, existing []sdkaccess.Prov
 		return nil, nil, nil, nil, nil
 	}
 
-	result = sdkaccess.RegisteredProviders()
+	result = prioritizeTenantProvider(sdkaccess.RegisteredProviders())
 
 	existingMap := make(map[string]sdkaccess.Provider, len(existing))
 	for _, provider := range existing {
@@ -109,6 +110,27 @@ func identifierFromProvider(provider sdkaccess.Provider) string {
 		return ""
 	}
 	return strings.TrimSpace(provider.Identifier())
+}
+
+// prioritizeTenantProvider ensures tenant-api-key is evaluated before config-inline
+// so bound user/workspace keys are always metered and limit-enforced even if the same
+// key string also appears in legacy config.yaml api-keys.
+func prioritizeTenantProvider(providers []sdkaccess.Provider) []sdkaccess.Provider {
+	if len(providers) <= 1 {
+		return providers
+	}
+	ordered := make([]sdkaccess.Provider, 0, len(providers))
+	for _, p := range providers {
+		if strings.EqualFold(identifierFromProvider(p), tenantcore.AccessProviderID) {
+			ordered = append(ordered, p)
+		}
+	}
+	for _, p := range providers {
+		if !strings.EqualFold(identifierFromProvider(p), tenantcore.AccessProviderID) {
+			ordered = append(ordered, p)
+		}
+	}
+	return ordered
 }
 
 func providerInstanceEqual(a, b sdkaccess.Provider) bool {

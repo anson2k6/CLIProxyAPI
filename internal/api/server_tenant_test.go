@@ -75,6 +75,9 @@ func TestTenantEndToEndFlow(t *testing.T) {
 
 	cfg := &config.Config{
 		Port: 0,
+		SDKConfig: config.SDKConfig{
+			APIKeys: []string{"sk-legacy-shared-key"},
+		},
 		RemoteManagement: config.RemoteManagement{
 			SecretKey: "test-mgmt-secret",
 		},
@@ -224,6 +227,23 @@ func TestTenantEndToEndFlow(t *testing.T) {
 	})
 	if c2.Code != http.StatusTooManyRequests {
 		t.Fatalf("2nd user inference request expected 429, got %d body=%s", c2.Code, c2.Body.String())
+	}
+
+	// 6c. An imported key that ALSO exists in legacy config.yaml api-keys must still be matched
+	// by tenant-api-key first so user limits and usage tracking apply.
+	importRec := doReq(http.MethodPost, "/v8/tenant/admin/users/user_member_1/api-keys/import", "Bearer "+adminJWT, map[string]any{
+		"name": "legacy-imported",
+		"key":  "sk-legacy-shared-key",
+	})
+	if importRec.Code != http.StatusCreated {
+		t.Fatalf("import legacy key status=%d body=%s", importRec.Code, importRec.Body.String())
+	}
+	legacyLimited := doReq(http.MethodPost, "/v1/chat/completions", "Bearer sk-legacy-shared-key", map[string]any{
+		"model":    "gpt-5",
+		"messages": []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	if legacyLimited.Code != http.StatusTooManyRequests {
+		t.Fatalf("imported legacy key should hit user_member_1's 1 RPM limit (429), got %d body=%s", legacyLimited.Code, legacyLimited.Body.String())
 	}
 
 	// 7. Proxy calls with workspace API key: always bypass user limits (never 429).
