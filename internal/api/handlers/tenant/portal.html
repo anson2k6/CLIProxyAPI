@@ -263,6 +263,7 @@
       <div class="card tab-panel" id="panel-my-keys">
         <h2>My Sub API Keys</h2>
         <p class="muted">Keys created here are tied to your account and count toward your user-specific limits.</p>
+        <div class="grid" id="myKeysUsageSummary"></div>
         <div class="row" style="margin-bottom:14px;">
           <div class="field">
             <label>Key Name</label>
@@ -287,6 +288,13 @@
         <h2>My Usage &amp; Effective Limits</h2>
         <p class="muted">Rolling UTC usage counters across all of your sub API keys (workspace keys are excluded).</p>
         <div class="grid" id="myUsageGrid"></div>
+        <h3 style="margin-top:16px;">Usage by Sub API Key</h3>
+        <table>
+          <thead>
+            <tr><th>Name</th><th>Prefix</th><th>Req/Min</th><th>Req/Day</th><th>Req/Mo</th><th>Tok/Day</th><th>Tok/Mo</th></tr>
+          </thead>
+          <tbody id="myUsageByKeyTable"></tbody>
+        </table>
       </div>
 
       <!-- My Subscription -->
@@ -320,9 +328,13 @@
       <div class="card tab-panel hidden" id="panel-admin-users">
         <h2>Users &amp; Per-User Limits</h2>
         <p class="muted">Configure individual request and token limits for each user (0 = unlimited).</p>
+        <div class="stat" style="margin-bottom:14px;">
+          <div class="label">Admin Users</div>
+          <div id="adminUsersSummary" style="margin-top:6px;display:flex;gap:8px;flex-wrap:wrap;"></div>
+        </div>
         <table>
           <thead>
-            <tr><th>User ID / Email</th><th>RPM</th><th>Req/Day</th><th>Req/Mo</th><th>Tok/Day</th><th>Tok/Mo</th><th>Actions</th></tr>
+            <tr><th>User ID / Email</th><th>Role</th><th>RPM</th><th>Req/Day</th><th>Req/Mo</th><th>Tok/Day</th><th>Tok/Mo</th><th>Actions</th></tr>
           </thead>
           <tbody id="adminUsersTable"></tbody>
         </table>
@@ -444,6 +456,7 @@
       document.getElementById("modeBadge").textContent = state.isAdmin ? "Clerk Admin" : "Clerk User";
 
       const keysData = await api("GET", "/v8/tenant/me/api-keys");
+      const usageData = await api("GET", "/v8/tenant/me/usage");
       const tbody = document.getElementById("myKeysTable");
       tbody.innerHTML = "";
       for (const k of (keysData.api_keys || [])) {
@@ -460,15 +473,35 @@
         tbody.appendChild(tr);
       }
 
-      const u = me.usage || {};
-      const l = me.effective_limits || {};
-      document.getElementById("myUsageGrid").innerHTML = `
+      const u = usageData.usage || me.usage || {};
+      const l = usageData.effective_limits || me.effective_limits || {};
+      const usageCardsHtml = `
         <div class="stat"><div class="label">Requests / Min</div><div class="value">${u.requests_minute || 0} / ${fmtLimit(l.requests_per_minute)}</div></div>
         <div class="stat"><div class="label">Requests / Day</div><div class="value">${u.requests_day || 0} / ${fmtLimit(l.requests_per_day)}</div></div>
         <div class="stat"><div class="label">Requests / Month</div><div class="value">${u.requests_month || 0} / ${fmtLimit(l.requests_per_month)}</div></div>
         <div class="stat"><div class="label">Tokens / Day</div><div class="value">${(u.tokens_day || 0).toLocaleString()} / ${fmtLimit(l.tokens_per_day)}</div></div>
         <div class="stat"><div class="label">Tokens / Month</div><div class="value">${(u.tokens_month || 0).toLocaleString()} / ${fmtLimit(l.tokens_per_month)}</div></div>
       `;
+      document.getElementById("myUsageGrid").innerHTML = usageCardsHtml;
+      document.getElementById("myKeysUsageSummary").innerHTML = usageCardsHtml;
+
+      const byKey = usageData.by_api_key || {};
+      const byKeyBody = document.getElementById("myUsageByKeyTable");
+      byKeyBody.innerHTML = "";
+      for (const k of (keysData.api_keys || [])) {
+        const ku = byKey[k.id] || {};
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td>${escapeHtml(k.name)}</td>
+          <td><code>${escapeHtml(k.key_prefix)}</code></td>
+          <td>${ku.requests_minute || 0}</td>
+          <td>${ku.requests_day || 0}</td>
+          <td>${ku.requests_month || 0}</td>
+          <td>${(ku.tokens_day || 0).toLocaleString()}</td>
+          <td>${(ku.tokens_month || 0).toLocaleString()}</td>
+        `;
+        byKeyBody.appendChild(tr);
+      }
 
       const sub = me.subscription || {};
       const plan = me.plan || {};
@@ -507,13 +540,28 @@
       }
 
       const usersData = await api("GET", "/v8/tenant/admin/users");
+      const adminSummaryEl = document.getElementById("adminUsersSummary");
+      const adminList = usersData.admin_users || [];
+      const adminIDs = usersData.admin_user_ids || [];
+      if (adminList.length > 0) {
+        adminSummaryEl.innerHTML = adminList
+          .map(u => `<span class="badge green">${escapeHtml(u.email || u.id)} (<code>${escapeHtml(u.id)}</code>)</span>`)
+          .join("");
+      } else if (adminIDs.length > 0) {
+        adminSummaryEl.innerHTML = adminIDs.map(id => `<span class="badge green"><code>${escapeHtml(id)}</code></span>`).join("");
+      } else {
+        adminSummaryEl.innerHTML = '<span class="muted">No Clerk admin users configured yet</span>';
+      }
+
       const uBody = document.getElementById("adminUsersTable");
       uBody.innerHTML = "";
       for (const u of (usersData.users || [])) {
         const lim = u.limits || {};
+        const roleBadge = u.is_admin ? '<span class="badge green">Admin</span>' : '<span class="badge">User</span>';
         const tr = document.createElement("tr");
         tr.innerHTML = `
           <td><div><code>${escapeHtml(u.id)}</code></div><div class="muted" style="margin:0">${escapeHtml(u.email || "")}</div></td>
+          <td>${roleBadge}</td>
           <td><input type="number" min="0" value="${lim.requests_per_minute || 0}" style="width:76px" data-u-rpm="${u.id}" /></td>
           <td><input type="number" min="0" value="${lim.requests_per_day || 0}" style="width:86px" data-u-rpd="${u.id}" /></td>
           <td><input type="number" min="0" value="${lim.requests_per_month || 0}" style="width:90px" data-u-rpmo="${u.id}" /></td>

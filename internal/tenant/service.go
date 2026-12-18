@@ -297,6 +297,70 @@ func (s *Service) CreateUserAPIKey(ctx context.Context, userID, name string, lim
 	return s.createAPIKey(ctx, APIKeyScopeUser, userID, userID, name, false, limits, expiresAt)
 }
 
+// ImportUserAPIKey binds an existing raw API key secret to userID so requests using it
+// are attributed to that user and enforced against their limits.
+func (s *Service) ImportUserAPIKey(ctx context.Context, userID, createdBy, name, rawSecret string, limits *UserLimits, expiresAt *time.Time) (*APIKey, error) {
+	userID = strings.TrimSpace(userID)
+	rawSecret = strings.TrimSpace(rawSecret)
+	if userID == "" || rawSecret == "" {
+		return nil, fmt.Errorf("%w: user_id and key are required", ErrInvalidArgument)
+	}
+	if limits != nil {
+		if errVal := limits.Validate(); errVal != nil {
+			return nil, errVal
+		}
+	}
+	if _, errGet := s.store.GetUser(ctx, userID); errors.Is(errGet, ErrNotFound) {
+		now := s.nowFunc().UTC()
+		if _, errUpsert := s.store.UpsertUser(ctx, &User{ID: userID, CreatedAt: now, UpdatedAt: now}); errUpsert != nil {
+			return nil, errUpsert
+		}
+		if _, errSub := s.EnsureUserSubscription(ctx, userID); errSub != nil {
+			return nil, errSub
+		}
+	} else if errGet != nil {
+		return nil, errGet
+	}
+
+	hash := HashAPIKey(rawSecret)
+	if existing, errExisting := s.store.GetAPIKeyByHash(ctx, hash); errExisting == nil && existing != nil {
+		return existing, nil
+	}
+
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = "imported"
+	}
+	now := s.nowFunc().UTC()
+	var expCopy *time.Time
+	if expiresAt != nil {
+		t := expiresAt.UTC()
+		expCopy = &t
+	}
+	var limitsCopy *UserLimits
+	if limits != nil {
+		c := *limits
+		limitsCopy = &c
+	}
+	key := &APIKey{
+		ID:               "key_" + uuid.NewString(),
+		Name:             name,
+		KeyPrefix:        maskKeyPrefix(rawSecret),
+		KeyHash:          hash,
+		Scope:            APIKeyScopeUser,
+		UserID:           userID,
+		CreatedBy:        strings.TrimSpace(createdBy),
+		BypassUserLimits: false,
+		Limits:           limitsCopy,
+		ExpiresAt:        expCopy,
+		CreatedAt:        now,
+	}
+	if errCreate := s.store.CreateAPIKey(ctx, key); errCreate != nil {
+		return nil, errCreate
+	}
+	return key, nil
+}
+
 // CreateWorkspaceAPIKey creates a shared workspace-level API key that does not count
 // against any user's limits (BypassUserLimits is always true).
 func (s *Service) CreateWorkspaceAPIKey(ctx context.Context, createdBy, name string, expiresAt *time.Time) (*CreatedAPIKey, error) {

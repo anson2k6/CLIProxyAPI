@@ -161,7 +161,7 @@ func (v *ClerkVerifier) IsAdmin(claims *ClerkClaims) bool {
 	if v == nil || claims == nil {
 		return false
 	}
-	if _, ok := v.adminUserIDs[strings.TrimSpace(claims.Subject)]; ok {
+	if v.IsAdminUserID(claims.Subject) {
 		return true
 	}
 	if role := strings.ToLower(strings.TrimSpace(claims.OrgRole)); role != "" {
@@ -175,6 +175,36 @@ func (v *ClerkVerifier) IsAdmin(claims *ClerkClaims) bool {
 		}
 	}
 	return false
+}
+
+// IsAdminUserID reports whether userID is explicitly listed in admin-user-ids.
+func (v *ClerkVerifier) IsAdminUserID(userID string) bool {
+	if v == nil {
+		return false
+	}
+	_, ok := v.adminUserIDs[strings.TrimSpace(userID)]
+	return ok
+}
+
+// IsAdminRole reports whether role matches a configured admin role.
+func (v *ClerkVerifier) IsAdminRole(role string) bool {
+	if v == nil {
+		return false
+	}
+	_, ok := v.adminRoles[strings.ToLower(strings.TrimSpace(role))]
+	return ok
+}
+
+// AdminUserIDs returns the configured list of explicit admin Clerk user IDs.
+func (v *ClerkVerifier) AdminUserIDs() []string {
+	if v == nil || len(v.adminUserIDs) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, len(v.adminUserIDs))
+	for id := range v.adminUserIDs {
+		out = append(out, id)
+	}
+	return out
 }
 
 type jwtHeader struct {

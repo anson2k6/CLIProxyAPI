@@ -75,6 +75,7 @@ func (h *Handler) RegisterRoutes(router gin.IRouter) {
 		admin.GET("/users", h.ListUsers)
 		admin.PUT("/users/:user_id/limits", h.UpdateUserLimits)
 		admin.PUT("/users/:user_id/disabled", h.SetUserDisabled)
+		admin.POST("/users/:user_id/api-keys/import", h.ImportUserAPIKey)
 		admin.GET("/plans", h.ListPlans)
 		admin.PUT("/plans/:plan_id", h.UpsertPlan)
 		admin.PUT("/users/:user_id/subscription", h.UpsertUserSubscription)
@@ -393,7 +394,52 @@ func (h *Handler) ListUsers(c *gin.Context) {
 	if users == nil {
 		users = []*tenantcore.User{}
 	}
-	c.JSON(http.StatusOK, gin.H{"users": users})
+	verifier := h.service.Clerk()
+	type adminUserEntry struct {
+		*tenantcore.User
+		IsAdmin bool `json:"is_admin"`
+	}
+	enriched := make([]adminUserEntry, 0, len(users))
+	adminUsers := make([]adminUserEntry, 0)
+	for _, u := range users {
+		isAdmin := verifier != nil && (verifier.IsAdminUserID(u.ID) || verifier.IsAdminRole(u.Role))
+		entry := adminUserEntry{User: u, IsAdmin: isAdmin}
+		enriched = append(enriched, entry)
+		if isAdmin {
+			adminUsers = append(adminUsers, entry)
+		}
+	}
+	adminIDs := []string{}
+	if verifier != nil {
+		adminIDs = verifier.AdminUserIDs()
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"users":          enriched,
+		"admin_users":    adminUsers,
+		"admin_user_ids": adminIDs,
+	})
+}
+
+type importUserAPIKeyRequest struct {
+	Name      string                 `json:"name"`
+	Key       string                 `json:"key"`
+	Limits    *tenantcore.UserLimits `json:"limits,omitempty"`
+	ExpiresAt *time.Time             `json:"expires_at,omitempty"`
+}
+
+func (h *Handler) ImportUserAPIKey(c *gin.Context) {
+	userID := strings.TrimSpace(c.Param("user_id"))
+	var req importUserAPIKeyRequest
+	if errDecode := decodeJSON(c.Request.Body, &req); errDecode != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+	key, errImport := h.service.ImportUserAPIKey(c.Request.Context(), userID, actorFromContext(c), req.Name, req.Key, req.Limits, req.ExpiresAt)
+	if errImport != nil {
+		writeServiceError(c, errImport)
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{"api_key": key})
 }
 
 type updateUserLimitsRequest struct {
