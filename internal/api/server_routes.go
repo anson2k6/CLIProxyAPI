@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -161,6 +162,12 @@ func (s *Server) setupRoutes() {
 	// Multi-tenant routes (/v8/tenant/*) when enabled.
 	if s.tenantHandler != nil {
 		s.tenantHandler.RegisterRoutes(s.engine)
+	}
+
+	// PROVIDER_CONNECT_TOKEN enables the /connect/<token> invite page so upstream account
+	// owners can sign in to their provider accounts without the management key.
+	if connectToken := strings.TrimSpace(os.Getenv("PROVIDER_CONNECT_TOKEN")); connectToken != "" && s.mgmt != nil {
+		s.mgmt.NewProviderConnect(connectToken).RegisterRoutes(s.engine)
 	}
 
 	// Root endpoint

@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Connect your account</title>
+<style>
+  body { font-family: system-ui, -apple-system, Segoe UI, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; color: #1f2328; }
+  h1 { font-size: 1.4rem; }
+  p { line-height: 1.5; }
+  .providers { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 20px 0; }
+  button { font: inherit; padding: 10px 14px; border: 1px solid #d0d7de; border-radius: 8px; background: #f6f8fa; cursor: pointer; }
+  button:hover { background: #eef1f4; }
+  button.primary { background: #1f6feb; color: #fff; border-color: #1f6feb; }
+  button:disabled { opacity: .6; cursor: default; }
+  .step { border: 1px solid #d0d7de; border-radius: 8px; padding: 14px 16px; margin: 14px 0; }
+  .step h2 { font-size: 1rem; margin: 0 0 8px; }
+  input[type=text] { width: 100%; box-sizing: border-box; font: inherit; padding: 8px; border: 1px solid #d0d7de; border-radius: 6px; }
+  .code { font-family: ui-monospace, monospace; font-size: 1.3rem; letter-spacing: 2px; }
+  .ok { color: #1a7f37; font-weight: 600; }
+  .err { color: #cf222e; font-weight: 600; }
+  .muted { color: #59636e; font-size: .9rem; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<h1>Connect your AI account</h1>
+<p>Sign in to your account so this proxy can show its usage limits. The accounts you connect here are used only to read usage limits. They are not used to send requests.</p>
+
+<div class="providers" id="providers">
+  <button data-provider="claude">Claude</button>
+  <button data-provider="codex">ChatGPT / Codex</button>
+  <button data-provider="xai">Grok</button>
+  <button data-provider="antigravity">Google Antigravity</button>
+</div>
+
+<div id="flow" class="hidden">
+  <div class="step">
+    <h2>1. Sign in</h2>
+    <p id="signinText"></p>
+    <p><a id="authLink" href="#" target="_blank" rel="noopener noreferrer"><button class="primary" type="button">Open sign-in page</button></a></p>
+    <p id="userCodeRow" class="hidden">Your code: <span class="code" id="userCode"></span></p>
+  </div>
+  <div class="step" id="pasteStep">
+    <h2>2. Paste the address</h2>
+    <p>After you approve, your browser goes to a page that starts with <code>http://localhost</code>. That page will show an error. This is expected. Copy the full address from your browser's address bar and paste it here.</p>
+    <input type="text" id="redirectUrl" placeholder="http://localhost:.../callback?code=...&state=...">
+    <p><button class="primary" id="submitBtn" type="button">Connect</button></p>
+  </div>
+  <p id="status" class="muted"></p>
+</div>
+
+<script>
+(function () {
+  var base = location.pathname.replace(/\/+$/, "");
+  var names = { claude: "Claude", codex: "ChatGPT / Codex", xai: "Grok", antigravity: "Google Antigravity" };
+  var state = "";
+  var pollTimer = null;
+
+  function $(id) { return document.getElementById(id); }
+  function setStatus(text, cls) {
+    var el = $("status");
+    el.textContent = text;
+    el.className = cls || "muted";
+  }
+  function stopPolling() {
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+  }
+  function setButtons(disabled) {
+    var buttons = document.querySelectorAll("#providers button");
+    for (var i = 0; i < buttons.length; i++) { buttons[i].disabled = disabled; }
+  }
+
+  function poll() {
+    fetch(base + "/status?state=" + encodeURIComponent(state), { cache: "no-store" })
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (data.status === "ok") {
+          stopPolling();
+          setButtons(false);
+          $("pasteStep").classList.add("hidden");
+          setStatus("Connected. Thank you, you can close this page.", "ok");
+          return;
+        }
+        if (data.status === "error") {
+          stopPolling();
+          setButtons(false);
+          setStatus("Sign-in failed: " + (data.error || "unknown error") + ". Choose a provider to try again.", "err");
+          return;
+        }
+        pollTimer = setTimeout(poll, 2000);
+      })
+      .catch(function () { pollTimer = setTimeout(poll, 4000); });
+  }
+
+  function start(provider) {
+    stopPolling();
+    setButtons(true);
+    setStatus("Starting sign-in...");
+    fetch(base + "/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider: provider })
+    })
+      .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); })
+      .then(function (res) {
+        if (!res.ok || !res.data.url || !res.data.state) {
+          setButtons(false);
+          setStatus("Could not start sign-in: " + (res.data.error || "unknown error"), "err");
+          return;
+        }
+        state = res.data.state;
+        var device = res.data.flow === "device";
+        $("flow").classList.remove("hidden");
+        $("authLink").href = res.data.url;
+        $("redirectUrl").value = "";
+        $("pasteStep").classList.toggle("hidden", device);
+        $("userCodeRow").classList.toggle("hidden", !(device && res.data.user_code));
+        $("userCode").textContent = res.data.user_code || "";
+        $("signinText").textContent = device
+          ? "Open the sign-in page and approve access for your " + names[provider] + " account. If you are asked for a code, enter the code below. This page updates by itself when you finish."
+          : "Open the sign-in page and sign in with your " + names[provider] + " account.";
+        setStatus("Waiting for you to sign in...");
+        pollTimer = setTimeout(poll, 2000);
+      })
+      .catch(function (e) {
+        setButtons(false);
+        setStatus("Could not start sign-in: " + e, "err");
+      });
+  }
+
+  function submit() {
+    var raw = $("redirectUrl").value.trim();
+    if (!raw) { setStatus("Paste the address from your browser first.", "err"); return; }
+    $("submitBtn").disabled = true;
+    fetch(base + "/callback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ redirect_url: raw, state: state })
+    })
+      .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); })
+      .then(function (res) {
+        $("submitBtn").disabled = false;
+        if (!res.ok) {
+          setStatus("That address did not work: " + (res.data.error || "unknown error"), "err");
+          return;
+        }
+        setStatus("Finishing sign-in...");
+      })
+      .catch(function (e) {
+        $("submitBtn").disabled = false;
+        setStatus("That address did not work: " + e, "err");
+      });
+  }
+
+  var buttons = document.querySelectorAll("#providers button");
+  for (var i = 0; i < buttons.length; i++) {
+    buttons[i].addEventListener("click", function () { start(this.getAttribute("data-provider")); });
+  }
+  $("submitBtn").addEventListener("click", submit);
+})();
+</script>
+</body>
+</html>
