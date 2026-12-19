@@ -137,7 +137,8 @@
     fetch(base + "/callback", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ redirect_url: raw, state: state })
+      // The pasted address carries its own state; sending ours could pair it with the wrong sign-in.
+      body: JSON.stringify({ redirect_url: raw })
     })
       .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); })
       .then(function (res) {
