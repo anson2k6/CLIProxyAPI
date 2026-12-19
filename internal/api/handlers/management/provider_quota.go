@@ -20,6 +20,7 @@ import (
 // so values match what operators already see there.
 const (
 	claudeQuotaURL       = "https://api.anthropic.com/api/oauth/usage"
+	claudeProfileURL     = "https://api.anthropic.com/api/oauth/profile"
 	codexQuotaURL        = "https://chatgpt.com/backend-api/wham/usage"
 	xaiQuotaURL          = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
 	antigravityQuotaURL  = "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
@@ -36,6 +37,13 @@ type ProviderQuotaWindow struct {
 	ResetsAt    string   `json:"resets_at,omitempty"`
 }
 
+// ProviderQuotaDetail is one extra provider-reported fact about an account, such as
+// subscription status or credits.
+type ProviderQuotaDetail struct {
+	Label string `json:"label"`
+	Value string `json:"value"`
+}
+
 // ProviderQuota is the live provider-reported quota for one upstream credential.
 type ProviderQuota struct {
 	Provider string                `json:"provider"`
@@ -43,6 +51,7 @@ type ProviderQuota struct {
 	Plan     string                `json:"plan,omitempty"`
 	Disabled bool                  `json:"disabled"`
 	Windows  []ProviderQuotaWindow `json:"windows"`
+	Details  []ProviderQuotaDetail `json:"details,omitempty"`
 	Error    string                `json:"error,omitempty"`
 }
 
@@ -244,8 +253,63 @@ func fetchProviderQuota(cred quotaCredential, exec quotaExecutor) ProviderQuota 
 	}
 	if errParse != nil {
 		quota.Error = "unexpected provider response"
+		return quota
+	}
+	if provider == "claude" {
+		// The plan and subscription only come from the profile endpoint. It is optional:
+		// a failure here keeps the usage windows already read.
+		profileReq := req
+		profileReq.URL = claudeProfileURL
+		if profileStatus, profileBody, errProfile := exec(profileReq); errProfile == nil && profileStatus >= 200 && profileStatus < 300 {
+			if errProfileParse := parseClaudeProfile(profileBody, &quota); errProfileParse != nil {
+				log.WithError(errProfileParse).Debug("provider quota: unexpected claude profile response")
+			}
+		}
 	}
 	return quota
+}
+
+func (q *ProviderQuota) addDetail(label, value string) {
+	if strings.TrimSpace(value) == "" {
+		return
+	}
+	q.Details = append(q.Details, ProviderQuotaDetail{Label: label, Value: value})
+}
+
+func formatPercent(v float64) string {
+	return strconv.FormatFloat(v, 'f', -1, 64) + "%"
+}
+
+// parseClaudeProfile reads the plan name and subscription status from GET /api/oauth/profile.
+func parseClaudeProfile(body []byte, quota *ProviderQuota) error {
+	var payload struct {
+		Organization struct {
+			PlanDisplayName       string `json:"plan_display_name"`
+			OrganizationType      string `json:"organization_type"`
+			RateLimitTier         string `json:"rate_limit_tier"`
+			SubscriptionStatus    string `json:"subscription_status"`
+			SubscriptionCreatedAt string `json:"subscription_created_at"`
+		} `json:"organization"`
+	}
+	if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
+		return errUnmarshal
+	}
+	org := payload.Organization
+	switch {
+	case org.PlanDisplayName != "":
+		quota.Plan = org.PlanDisplayName
+	case org.OrganizationType != "":
+		quota.Plan = org.OrganizationType
+	}
+	quota.addDetail("Rate limit tier", org.RateLimitTier)
+	if org.SubscriptionStatus != "" {
+		status := org.SubscriptionStatus
+		if len(org.SubscriptionCreatedAt) >= 10 {
+			status += " since " + org.SubscriptionCreatedAt[:10]
+		}
+		quota.addDetail("Subscription", status)
+	}
+	return nil
 }
 
 func quotaAccountLabel(auth *coreauth.Auth) string {
@@ -263,8 +327,9 @@ func percentPtr(v float64) *float64 { return &v }
 // parseClaudeQuota reads utilization windows from GET /api/oauth/usage.
 func parseClaudeQuota(body []byte, quota *ProviderQuota) error {
 	type window struct {
-		Utilization *float64 `json:"utilization"`
-		ResetsAt    string   `json:"resets_at"`
+		Utilization        *float64 `json:"utilization"`
+		UtilizationPrecise *float64 `json:"utilization_precise"`
+		ResetsAt           string   `json:"resets_at"`
 	}
 	var payload map[string]json.RawMessage
 	if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
@@ -286,7 +351,36 @@ func parseClaudeQuota(body []byte, quota *ProviderQuota) error {
 		if errWin := json.Unmarshal(raw, &win); errWin != nil || win.Utilization == nil {
 			continue
 		}
-		quota.Windows = append(quota.Windows, ProviderQuotaWindow{Label: w.label, UsedPercent: win.Utilization, ResetsAt: win.ResetsAt})
+		used := win.Utilization
+		if win.UtilizationPrecise != nil {
+			used = win.UtilizationPrecise
+		}
+		quota.Windows = append(quota.Windows, ProviderQuotaWindow{Label: w.label, UsedPercent: used, ResetsAt: win.ResetsAt})
+	}
+	// Which product used the weekly limit (Claude Code, chat, ...), as a share of the limit.
+	if raw, ok := payload["seven_day_breakdown"]; ok {
+		var breakdown struct {
+			Rows []struct {
+				DisplayName    string   `json:"display_name"`
+				PercentOfLimit *float64 `json:"percent_of_limit"`
+			} `json:"rows"`
+		}
+		if json.Unmarshal(raw, &breakdown) == nil {
+			for _, row := range breakdown.Rows {
+				if row.DisplayName == "" || row.PercentOfLimit == nil || *row.PercentOfLimit <= 0 {
+					continue
+				}
+				quota.addDetail("Weekly used by "+row.DisplayName, formatPercent(*row.PercentOfLimit)+" of limit")
+			}
+		}
+	}
+	if raw, ok := payload["extra_usage"]; ok {
+		var extra struct {
+			IsEnabled *bool `json:"is_enabled"`
+		}
+		if json.Unmarshal(raw, &extra) == nil && extra.IsEnabled != nil {
+			quota.addDetail("Extra usage", map[bool]string{true: "On", false: "Off"}[*extra.IsEnabled])
+		}
 	}
 	// Model-scoped weekly limits (e.g. Fable) are reported under "limits".
 	if raw, ok := payload["limits"]; ok {
@@ -322,15 +416,34 @@ func parseCodexQuota(body []byte, quota *ProviderQuota) error {
 	var payload struct {
 		PlanType  string `json:"plan_type"`
 		RateLimit *struct {
-			Primary   *window `json:"primary_window"`
-			Secondary *window `json:"secondary_window"`
+			LimitReached *bool   `json:"limit_reached"`
+			Primary      *window `json:"primary_window"`
+			Secondary    *window `json:"secondary_window"`
 		} `json:"rate_limit"`
+		Credits *struct {
+			HasCredits bool     `json:"has_credits"`
+			Unlimited  bool     `json:"unlimited"`
+			Balance    *float64 `json:"balance"`
+		} `json:"credits"`
 	}
 	if errUnmarshal := json.Unmarshal(body, &payload); errUnmarshal != nil {
 		return errUnmarshal
 	}
 	if payload.PlanType != "" {
 		quota.Plan = payload.PlanType
+	}
+	if payload.RateLimit != nil && payload.RateLimit.LimitReached != nil {
+		quota.addDetail("Limit reached", map[bool]string{true: "Yes", false: "No"}[*payload.RateLimit.LimitReached])
+	}
+	if c := payload.Credits; c != nil {
+		switch {
+		case c.Unlimited:
+			quota.addDetail("Credits", "Unlimited")
+		case c.Balance != nil:
+			quota.addDetail("Credits", strconv.FormatFloat(*c.Balance, 'f', -1, 64))
+		case !c.HasCredits:
+			quota.addDetail("Credits", "None")
+		}
 	}
 	if payload.RateLimit == nil {
 		return nil

@@ -450,12 +450,13 @@
             rows.push(`<tr><td>${provider}</td><td>${account}</td><td>${plan}</td><td colspan="3" class="muted">Provider reported no usage windows</td></tr>`);
             continue;
           }
-          for (const w of a.windows) {
+          const details = (a.details || []).map(d => `<div class="muted" style="font-size:12px">${escapeHtml(d.label)}: ${escapeHtml(d.value)}</div>`).join("");
+          a.windows.forEach((w, i) => {
             const pct = typeof w.used_percent === "number" ? w.used_percent : null;
             const pctText = pct === null ? "—" : (Math.round(pct * 10) / 10) + "%";
             const color = pct === null ? "" : pct >= 90 ? "red" : pct >= 75 ? "amber" : "green";
-            rows.push(`<tr><td>${provider}</td><td>${account}</td><td>${plan}</td><td>${escapeHtml(w.label)}</td><td>${color ? `<span class="badge ${color}">${pctText}</span>` : pctText}</td><td>${fmtDate(w.resets_at)}</td></tr>`);
-          }
+            rows.push(`<tr><td>${provider}</td><td>${account}</td><td>${plan}${i === 0 ? details : ""}</td><td>${escapeHtml(w.label)}</td><td>${color ? `<span class="badge ${color}">${pctText}</span>` : pctText}</td><td>${fmtDate(w.resets_at)}</td></tr>`);
+          });
         }
         tbody.innerHTML = rows.length ? rows.join("") : '<tr><td colspan="6" class="muted">No upstream provider accounts are configured on this server.</td></tr>';
       } catch (err) {
