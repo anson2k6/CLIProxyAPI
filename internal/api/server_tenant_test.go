@@ -75,7 +75,8 @@ func TestTenantEndToEndFlow(t *testing.T) {
 	svc.SetClerkPublishableKey("pk_test_" + base64.StdEncoding.EncodeToString([]byte("clerk.sudosapient.test$")))
 
 	cfg := &config.Config{
-		Port: 0,
+		Port:    0,
+		AuthDir: t.TempDir(),
 		SDKConfig: config.SDKConfig{
 			APIKeys: []string{"sk-legacy-shared-key"},
 		},
@@ -324,6 +325,62 @@ func TestTenantEndToEndFlow(t *testing.T) {
 	}
 	if rec := doReq(http.MethodGet, "/v8/tenant/admin/provider-quota", "Bearer "+userJWT, nil); rec.Code != http.StatusForbidden {
 		t.Fatalf("member on admin provider quota expected 403, got %d", rec.Code)
+	}
+	if rec := doReq(http.MethodGet, "/v8/tenant/admin/provider-quota?refresh=1", "Bearer "+adminJWT, nil); rec.Code != http.StatusOK || fetches != 2 {
+		t.Fatalf("admin provider quota refresh expected 200 and fetches=2, got status=%d fetches=%d", rec.Code, fetches)
+	}
+
+	// 11. Admin overall usage endpoint aggregates all users + workspace keys; non-admin gets 403.
+	if rec := doReq(http.MethodGet, "/v8/tenant/admin/usage/overall", "Bearer "+userJWT, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("member on admin overall usage expected 403, got %d", rec.Code)
+	}
+	overallRec := doReq(http.MethodGet, "/v8/tenant/admin/usage/overall", "Bearer "+adminJWT, nil)
+	if overallRec.Code != http.StatusOK {
+		t.Fatalf("admin overall usage status=%d body=%s", overallRec.Code, overallRec.Body.String())
+	}
+	var overallResp struct {
+		TotalUsers          int `json:"total_users"`
+		ActiveWorkspaceKeys int `json:"active_workspace_keys"`
+		ByUser              []struct {
+			User struct {
+				ID string `json:"id"`
+			} `json:"user"`
+		} `json:"by_user"`
+	}
+	if err := json.Unmarshal(overallRec.Body.Bytes(), &overallResp); err != nil {
+		t.Fatalf("unmarshal overall usage: %v", err)
+	}
+	if overallResp.TotalUsers < 2 || overallResp.ActiveWorkspaceKeys != 1 || len(overallResp.ByUser) < 2 {
+		t.Fatalf("unexpected overall usage response: %+v", overallResp)
+	}
+
+	// 12. Admin can create, list, and revoke a user's sub API keys; non-admin gets 403.
+	if rec := doReq(http.MethodGet, "/v8/tenant/admin/users/user_member_1/api-keys", "Bearer "+userJWT, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("member on admin user keys expected 403, got %d", rec.Code)
+	}
+	adminCreateKeyRec := doReq(http.MethodPost, "/v8/tenant/admin/users/user_member_1/api-keys", "Bearer "+adminJWT, map[string]any{"name": "admin-issued"})
+	if adminCreateKeyRec.Code != http.StatusCreated {
+		t.Fatalf("admin create user key status=%d body=%s", adminCreateKeyRec.Code, adminCreateKeyRec.Body.String())
+	}
+	var adminIssuedKey tenantcore.CreatedAPIKey
+	if err := json.Unmarshal(adminCreateKeyRec.Body.Bytes(), &adminIssuedKey); err != nil {
+		t.Fatalf("unmarshal admin issued key: %v", err)
+	}
+	adminListKeysRec := doReq(http.MethodGet, "/v8/tenant/admin/users/user_member_1/api-keys", "Bearer "+adminJWT, nil)
+	if adminListKeysRec.Code != http.StatusOK || !bytes.Contains(adminListKeysRec.Body.Bytes(), []byte(adminIssuedKey.ID)) {
+		t.Fatalf("admin list user keys status=%d body=%s", adminListKeysRec.Code, adminListKeysRec.Body.String())
+	}
+	adminRevokeRec := doReq(http.MethodDelete, "/v8/tenant/admin/users/user_member_1/api-keys/"+adminIssuedKey.ID, "Bearer "+adminJWT, nil)
+	if adminRevokeRec.Code != http.StatusOK {
+		t.Fatalf("admin revoke user key status=%d body=%s", adminRevokeRec.Code, adminRevokeRec.Body.String())
+	}
+
+	// 13. Admin provider account management endpoints require admin auth.
+	if rec := doReq(http.MethodGet, "/v8/tenant/admin/providers/accounts", "Bearer "+userJWT, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("member on admin provider accounts expected 403, got %d", rec.Code)
+	}
+	if rec := doReq(http.MethodGet, "/v8/tenant/admin/providers/accounts", "Bearer "+adminJWT, nil); rec.Code != http.StatusOK {
+		t.Fatalf("admin provider accounts status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
 	// Verify Stop succeeds cleanly.

@@ -37,14 +37,26 @@ func (h *Handler) SetProviderQuotaSource(source ProviderQuotaSource) {
 	h.quotaCache.mu.Unlock()
 }
 
-func (h *Handler) providerQuotas(ctx context.Context) ([]management.ProviderQuota, time.Time, bool) {
+// InvalidateProviderQuotaCache clears the cached provider quota snapshot so the next
+// read fetches fresh values from upstream providers.
+func (h *Handler) InvalidateProviderQuotaCache() {
+	if h == nil {
+		return
+	}
+	h.quotaCache.mu.Lock()
+	h.quotaCache.fetchedAt = time.Time{}
+	h.quotaCache.quotas = nil
+	h.quotaCache.mu.Unlock()
+}
+
+func (h *Handler) providerQuotas(ctx context.Context, forceRefresh bool) ([]management.ProviderQuota, time.Time, bool) {
 	h.quotaCache.mu.Lock()
 	defer h.quotaCache.mu.Unlock()
 	if h.quotaSource == nil {
 		return nil, time.Time{}, false
 	}
 	now := time.Now()
-	if h.quotaCache.quotas == nil || now.Sub(h.quotaCache.fetchedAt) >= providerQuotaCacheTTL {
+	if forceRefresh || h.quotaCache.quotas == nil || now.Sub(h.quotaCache.fetchedAt) >= providerQuotaCacheTTL {
 		// Detach from the caller so one cancelled request does not cache failures for everyone.
 		h.quotaCache.quotas = h.quotaSource(context.WithoutCancel(ctx))
 		if h.quotaCache.quotas == nil {
@@ -64,16 +76,19 @@ func (h *Handler) GetMyProviderQuota(c *gin.Context) {
 	if claims := claimsFromContext(c); claims != nil && h.service.Clerk() != nil {
 		isAdmin = h.service.Clerk().IsAdmin(claims)
 	}
-	h.writeProviderQuota(c, !isAdmin)
+	h.writeProviderQuota(c, !isAdmin, false)
 }
 
 // GetAdminProviderQuota returns live provider-reported quota with account identities.
+// Pass ?refresh=1 to bypass the 60-second cache.
 func (h *Handler) GetAdminProviderQuota(c *gin.Context) {
-	h.writeProviderQuota(c, false)
+	force := strings.EqualFold(strings.TrimSpace(c.Query("refresh")), "1") ||
+		strings.EqualFold(strings.TrimSpace(c.Query("refresh")), "true")
+	h.writeProviderQuota(c, false, force)
 }
 
-func (h *Handler) writeProviderQuota(c *gin.Context, mask bool) {
-	quotas, fetchedAt, ok := h.providerQuotas(c.Request.Context())
+func (h *Handler) writeProviderQuota(c *gin.Context, mask bool, forceRefresh bool) {
+	quotas, fetchedAt, ok := h.providerQuotas(c.Request.Context(), forceRefresh)
 	if !ok {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "provider quota is unavailable"})
 		return

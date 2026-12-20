@@ -10,6 +10,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/management"
 	tenantcore "github.com/router-for-me/CLIProxyAPI/v8/internal/tenant"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -27,6 +28,17 @@ type Handler struct {
 	managementSecretFn func() string
 	quotaSource        ProviderQuotaSource
 	quotaCache         providerQuotaCache
+	mgmtHandler        *management.Handler
+}
+
+// SetManagementHandler attaches the server's management handler so workspace admins can
+// manage upstream provider accounts (OAuth login, status toggle, upload, delete) directly
+// from the tenant portal without a separate management login.
+func (h *Handler) SetManagementHandler(mgmt *management.Handler) {
+	if h == nil {
+		return
+	}
+	h.mgmtHandler = mgmt
 }
 
 // NewHandler constructs a tenant HTTP handler.
@@ -72,18 +84,33 @@ func (h *Handler) RegisterRoutes(router gin.IRouter) {
 		ws.GET("/usage", h.GetWorkspaceUsage)
 	}
 
-	// Admin endpoints for user limits, plans, and per-user subscriptions.
+	// Admin endpoints for user limits, overall usage, plans, subscriptions, and provider accounts.
 	admin := group.Group("/admin")
 	admin.Use(h.adminAuthMiddleware())
 	{
+		admin.GET("/usage/overall", h.GetAdminOverallUsage)
 		admin.GET("/users", h.ListUsers)
 		admin.GET("/provider-quota", h.GetAdminProviderQuota)
 		admin.PUT("/users/:user_id/limits", h.UpdateUserLimits)
 		admin.PUT("/users/:user_id/disabled", h.SetUserDisabled)
+		admin.GET("/users/:user_id/api-keys", h.AdminListUserAPIKeys)
+		admin.POST("/users/:user_id/api-keys", h.AdminCreateUserAPIKey)
+		admin.DELETE("/users/:user_id/api-keys/:id", h.AdminRevokeUserAPIKey)
 		admin.POST("/users/:user_id/api-keys/import", h.ImportUserAPIKey)
 		admin.GET("/plans", h.ListPlans)
 		admin.PUT("/plans/:plan_id", h.UpsertPlan)
 		admin.PUT("/users/:user_id/subscription", h.UpsertUserSubscription)
+
+		providers := admin.Group("/providers")
+		{
+			providers.GET("/accounts", h.AdminListProviderAccounts)
+			providers.POST("/accounts/upload", h.AdminUploadProviderAccount)
+			providers.PATCH("/accounts/status", h.AdminPatchProviderAccountStatus)
+			providers.DELETE("/accounts", h.AdminDeleteProviderAccount)
+			providers.POST("/oauth/start", h.AdminStartProviderOAuth)
+			providers.POST("/oauth/callback", h.AdminSubmitProviderOAuthCallback)
+			providers.GET("/oauth/status", h.AdminGetProviderOAuthStatus)
+		}
 	}
 }
 
@@ -553,6 +580,225 @@ func (h *Handler) UpsertUserSubscription(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"subscription": saved})
+}
+
+func addUsageSummary(dst *tenantcore.UsageSummary, src tenantcore.UsageSummary) {
+	dst.RequestsMinute += src.RequestsMinute
+	dst.RequestsDay += src.RequestsDay
+	dst.RequestsMonth += src.RequestsMonth
+	dst.TokensDay += src.TokensDay
+	dst.TokensMonth += src.TokensMonth
+	dst.TotalRequests += src.TotalRequests
+	dst.TotalTokens += src.TotalTokens
+}
+
+// GetAdminOverallUsage returns company-wide usage across all users and workspace keys,
+// along with a per-user breakdown against each user's effective limits.
+func (h *Handler) GetAdminOverallUsage(c *gin.Context) {
+	ctx := c.Request.Context()
+	users, errUsers := h.service.ListUsers(ctx)
+	if errUsers != nil {
+		writeServiceError(c, errUsers)
+		return
+	}
+	wsUsage, errWS := h.service.GetWorkspaceUsageSummary(ctx)
+	if errWS != nil {
+		writeServiceError(c, errWS)
+		return
+	}
+	wsKeys, errWSKeys := h.service.ListWorkspaceAPIKeys(ctx)
+	if errWSKeys != nil {
+		writeServiceError(c, errWSKeys)
+		return
+	}
+	activeWSKeys := 0
+	for _, k := range wsKeys {
+		if k != nil && k.RevokedAt == nil && !k.Disabled {
+			activeWSKeys++
+		}
+	}
+
+	type userUsageBreakdown struct {
+		User            *tenantcore.User        `json:"user"`
+		IsAdmin         bool                    `json:"is_admin"`
+		Usage           tenantcore.UsageSummary `json:"usage"`
+		EffectiveLimits tenantcore.UserLimits   `json:"effective_limits"`
+		TotalKeys       int                     `json:"total_keys"`
+		ActiveKeys      int                     `json:"active_keys"`
+	}
+
+	verifier := h.service.Clerk()
+	var usersTotal tenantcore.UsageSummary
+	var overall tenantcore.UsageSummary
+	addUsageSummary(&overall, wsUsage)
+
+	activeUsers := 0
+	totalUserKeys := 0
+	activeUserKeys := 0
+	byUser := make([]userUsageBreakdown, 0, len(users))
+
+	for _, u := range users {
+		if u == nil {
+			continue
+		}
+		if !u.Disabled {
+			activeUsers++
+		}
+		uUsage, _ := h.service.GetUserUsageSummary(ctx, u.ID)
+		uLimits, _ := h.service.ResolveEffectiveUserLimits(ctx, u.ID)
+		uKeys, _ := h.service.ListUserAPIKeys(ctx, u.ID)
+		uActiveKeys := 0
+		for _, k := range uKeys {
+			if k != nil && k.RevokedAt == nil && !k.Disabled {
+				uActiveKeys++
+			}
+		}
+		totalUserKeys += len(uKeys)
+		activeUserKeys += uActiveKeys
+		addUsageSummary(&usersTotal, uUsage)
+		addUsageSummary(&overall, uUsage)
+
+		isAdmin := verifier != nil && (verifier.IsAdminUserID(u.ID) || verifier.IsAdminRole(u.Role))
+		byUser = append(byUser, userUsageBreakdown{
+			User:            u,
+			IsAdmin:         isAdmin,
+			Usage:           uUsage,
+			EffectiveLimits: uLimits,
+			TotalKeys:       len(uKeys),
+			ActiveKeys:      uActiveKeys,
+		})
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"overall":               overall,
+		"users_total":           usersTotal,
+		"workspace_total":       wsUsage,
+		"total_users":           len(byUser),
+		"active_users":          activeUsers,
+		"total_user_keys":       totalUserKeys,
+		"active_user_keys":      activeUserKeys,
+		"total_workspace_keys":  len(wsKeys),
+		"active_workspace_keys": activeWSKeys,
+		"by_user":               byUser,
+	})
+}
+
+// AdminListUserAPIKeys lists all sub API keys belonging to a specific user along with per-key usage.
+func (h *Handler) AdminListUserAPIKeys(c *gin.Context) {
+	ctx := c.Request.Context()
+	userID := strings.TrimSpace(c.Param("user_id"))
+	keys, errList := h.service.ListUserAPIKeys(ctx, userID)
+	if errList != nil {
+		writeServiceError(c, errList)
+		return
+	}
+	if keys == nil {
+		keys = []*tenantcore.APIKey{}
+	}
+	byKey := make(map[string]tenantcore.UsageSummary, len(keys))
+	for _, k := range keys {
+		if kSummary, errK := h.service.GetAPIKeyUsageSummary(ctx, k.ID); errK == nil {
+			byKey[k.ID] = kSummary
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"api_keys":   keys,
+		"by_api_key": byKey,
+	})
+}
+
+// AdminCreateUserAPIKey creates a new sub API key tied to a specific user.
+func (h *Handler) AdminCreateUserAPIKey(c *gin.Context) {
+	userID := strings.TrimSpace(c.Param("user_id"))
+	var req createUserKeyRequest
+	if errDecode := decodeOptionalJSON(c.Request.Body, &req); errDecode != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+	created, errCreate := h.service.CreateUserAPIKey(c.Request.Context(), userID, req.Name, req.Limits, req.ExpiresAt)
+	if errCreate != nil {
+		writeServiceError(c, errCreate)
+		return
+	}
+	c.JSON(http.StatusCreated, created)
+}
+
+// AdminRevokeUserAPIKey revokes a specific user's sub API key.
+func (h *Handler) AdminRevokeUserAPIKey(c *gin.Context) {
+	userID := strings.TrimSpace(c.Param("user_id"))
+	keyID := strings.TrimSpace(c.Param("id"))
+	if errRevoke := h.service.RevokeUserAPIKey(c.Request.Context(), userID, keyID); errRevoke != nil {
+		writeServiceError(c, errRevoke)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "revoked", "id": keyID})
+}
+
+// AdminListProviderAccounts lists all upstream provider credentials managed by this server.
+func (h *Handler) AdminListProviderAccounts(c *gin.Context) {
+	if h.mgmtHandler == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "provider account management is unavailable"})
+		return
+	}
+	h.mgmtHandler.ListAuthFiles(c)
+}
+
+// AdminUploadProviderAccount uploads an upstream provider credential JSON file.
+func (h *Handler) AdminUploadProviderAccount(c *gin.Context) {
+	if h.mgmtHandler == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "provider account management is unavailable"})
+		return
+	}
+	h.mgmtHandler.UploadAuthFileV8(c)
+	h.InvalidateProviderQuotaCache()
+}
+
+// AdminPatchProviderAccountStatus enables or disables an upstream provider account.
+func (h *Handler) AdminPatchProviderAccountStatus(c *gin.Context) {
+	if h.mgmtHandler == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "provider account management is unavailable"})
+		return
+	}
+	h.mgmtHandler.PatchAuthFileStatus(c)
+	h.InvalidateProviderQuotaCache()
+}
+
+// AdminDeleteProviderAccount deletes an upstream provider account by ?name=...
+func (h *Handler) AdminDeleteProviderAccount(c *gin.Context) {
+	if h.mgmtHandler == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "provider account management is unavailable"})
+		return
+	}
+	h.mgmtHandler.DeleteAuthFileV8(c)
+	h.InvalidateProviderQuotaCache()
+}
+
+// AdminStartProviderOAuth starts an upstream provider OAuth/device login flow.
+func (h *Handler) AdminStartProviderOAuth(c *gin.Context) {
+	if h.mgmtHandler == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "provider account management is unavailable"})
+		return
+	}
+	h.mgmtHandler.StartOAuthV8(c)
+}
+
+// AdminSubmitProviderOAuthCallback submits a pasted OAuth redirect URL / callback code.
+func (h *Handler) AdminSubmitProviderOAuthCallback(c *gin.Context) {
+	if h.mgmtHandler == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "provider account management is unavailable"})
+		return
+	}
+	h.mgmtHandler.PostOAuthCallbackV8(c)
+	h.InvalidateProviderQuotaCache()
+}
+
+// AdminGetProviderOAuthStatus polls the status of an in-progress provider OAuth flow.
+func (h *Handler) AdminGetProviderOAuthStatus(c *gin.Context) {
+	if h.mgmtHandler == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "provider account management is unavailable"})
+		return
+	}
+	h.mgmtHandler.GetAuthStatus(c)
 }
 
 func claimsFromContext(c *gin.Context) *tenantcore.ClerkClaims {
