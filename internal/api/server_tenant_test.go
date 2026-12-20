@@ -65,9 +65,10 @@ func TestTenantEndToEndFlow(t *testing.T) {
 	})
 
 	verifier := tenantcore.NewClerkVerifier(config.TenantClerkConfig{
-		JWKSURL:    jwksSrv.URL,
-		Issuer:     issuer,
-		AdminRoles: []string{"org:admin"},
+		JWKSURL:             jwksSrv.URL,
+		Issuer:              issuer,
+		AdminRoles:          []string{"org:admin"},
+		AllowedEmailDomains: []string{"sudosapient.com"},
 	}, nil, jwksSrv.Client())
 	svc := tenantcore.NewService(store, verifier, tenantcore.UserLimits{}, tenantcore.DefaultPlanID)
 	svc.SetNowFunc(func() time.Time { return now })
@@ -92,14 +93,26 @@ func TestTenantEndToEndFlow(t *testing.T) {
 		"sub":   "user_member_1",
 		"iss":   issuer,
 		"exp":   now.Add(time.Hour).Unix(),
-		"email": "member@sudosapient.dev",
+		"email": "member@sudosapient.com",
 	})
 	adminJWT := signJWT(map[string]any{
 		"sub":      "user_admin_1",
 		"iss":      issuer,
 		"exp":      now.Add(time.Hour).Unix(),
-		"email":    "admin@sudosapient.dev",
+		"email":    "admin@sudosapient.com",
 		"org_role": "org:admin",
+	})
+	outsiderJWT := signJWT(map[string]any{
+		"sub":   "user_outsider_1",
+		"iss":   issuer,
+		"exp":   now.Add(time.Hour).Unix(),
+		"email": "outsider@gmail.com",
+	})
+	spoofJWT := signJWT(map[string]any{
+		"sub":   "user_spoof_1",
+		"iss":   issuer,
+		"exp":   now.Add(time.Hour).Unix(),
+		"email": "spoof@notsudosapient.com",
 	})
 
 	doReq := func(method, path, authHeader string, body any) *httptest.ResponseRecorder {
@@ -128,21 +141,37 @@ func TestTenantEndToEndFlow(t *testing.T) {
 	if portalRec.Code != http.StatusOK || !bytes.Contains(portalRec.Body.Bytes(), []byte("CLIProxyAPI Portal")) {
 		t.Fatalf("GET /portal status=%d bodyLen=%d", portalRec.Code, portalRec.Body.Len())
 	}
+	if bytes.Contains(portalRec.Body.Bytes(), []byte("Legacy Management")) || bytes.Contains(portalRec.Body.Bytes(), []byte("serverMgmtLink")) {
+		t.Fatalf("GET /portal should not expose Legacy Management link")
+	}
 	cfgRec := doReq(http.MethodGet, "/v8/tenant/config", "", nil)
 	if cfgRec.Code != http.StatusOK {
 		t.Fatalf("GET /v8/tenant/config status=%d body=%s", cfgRec.Code, cfgRec.Body.String())
 	}
 	var pubCfg struct {
-		Enabled             bool   `json:"enabled"`
-		ClerkConfigured     bool   `json:"clerk_configured"`
-		ClerkFrontendAPI    string `json:"clerk_frontend_api"`
-		ClerkPublishableKey string `json:"clerk_publishable_key"`
+		Enabled             bool     `json:"enabled"`
+		ClerkConfigured     bool     `json:"clerk_configured"`
+		ClerkFrontendAPI    string   `json:"clerk_frontend_api"`
+		ClerkPublishableKey string   `json:"clerk_publishable_key"`
+		AllowedEmailDomains []string `json:"allowed_email_domains"`
 	}
 	if err := json.Unmarshal(cfgRec.Body.Bytes(), &pubCfg); err != nil {
 		t.Fatalf("unmarshal /v8/tenant/config: %v", err)
 	}
-	if !pubCfg.Enabled || !pubCfg.ClerkConfigured || pubCfg.ClerkFrontendAPI != "clerk.sudosapient.test" {
+	if !pubCfg.Enabled || !pubCfg.ClerkConfigured || pubCfg.ClerkFrontendAPI != "clerk.sudosapient.test" ||
+		len(pubCfg.AllowedEmailDomains) != 1 || pubCfg.AllowedEmailDomains[0] != "sudosapient.com" {
 		t.Fatalf("unexpected /v8/tenant/config response: %+v", pubCfg)
+	}
+
+	// 0b. Non-sudosapient.com Clerk users are rejected with 403 and not provisioned.
+	if rec := doReq(http.MethodGet, "/v8/tenant/me", "Bearer "+outsiderJWT, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("outsider@gmail.com expected 403, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodGet, "/v8/tenant/me", "Bearer "+spoofJWT, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("spoof@notsudosapient.com expected 403, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if _, errGet := svc.GetUser(context.Background(), "user_outsider_1"); errGet == nil {
+		t.Fatalf("outsider user should not be provisioned in store")
 	}
 
 	// 1. Clerk-authenticated user calls /v8/tenant/me -> auto-provisioned with default subscription.

@@ -26,16 +26,22 @@ func (h *Handler) GetPublicConfig(c *gin.Context) {
 			"clerk_configured":      false,
 			"clerk_publishable_key": "",
 			"clerk_frontend_api":    "",
+			"allowed_email_domains": []string{},
 		})
 		return
 	}
 	pubKey := h.service.ClerkPublishableKey()
 	frontendAPI := clerkFrontendAPIFromPublishableKey(pubKey)
+	allowedDomains := []string{}
+	if clerk := h.service.Clerk(); clerk != nil {
+		allowedDomains = clerk.AllowedEmailDomains()
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"enabled":               true,
 		"clerk_configured":      h.service.Clerk() != nil && pubKey != "",
 		"clerk_publishable_key": pubKey,
 		"clerk_frontend_api":    frontendAPI,
+		"allowed_email_domains": allowedDomains,
 	})
 }
 

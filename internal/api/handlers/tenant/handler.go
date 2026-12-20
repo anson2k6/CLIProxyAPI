@@ -131,6 +131,9 @@ func (h *Handler) clerkAuthMiddleware() gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid clerk token"})
 			return
 		}
+		if !h.enforceClerkEmailDomain(c, verifier, claims) {
+			return
+		}
 		user, _, errUser := h.service.EnsureUserFromClerk(c.Request.Context(), claims)
 		if errUser != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "failed to provision user"})
@@ -173,6 +176,9 @@ func (h *Handler) adminAuthMiddleware() gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid clerk token"})
 			return
 		}
+		if !h.enforceClerkEmailDomain(c, verifier, claims) {
+			return
+		}
 		if !verifier.IsAdmin(claims) {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "workspace admin privileges required"})
 			return
@@ -182,6 +188,52 @@ func (h *Handler) adminAuthMiddleware() gin.HandlerFunc {
 		c.Set(ctxKeyActorID, claims.Subject)
 		c.Next()
 	}
+}
+
+func formatAllowedDomainsMessage(domains []string) string {
+	formatted := make([]string, 0, len(domains))
+	for _, d := range domains {
+		if trimmed := strings.TrimSpace(d); trimmed != "" {
+			formatted = append(formatted, "@"+trimmed)
+		}
+	}
+	if len(formatted) == 0 {
+		return "email domain is not allowed"
+	}
+	return "access is restricted to " + strings.Join(formatted, ", ") + " email addresses"
+}
+
+func (h *Handler) enforceClerkEmailDomain(c *gin.Context, verifier *tenantcore.ClerkVerifier, claims *tenantcore.ClerkClaims) bool {
+	if verifier == nil || !verifier.HasEmailDomainRestriction() {
+		return true
+	}
+	email := strings.TrimSpace(claims.Email)
+	if email == "" && verifier.HasSecretKey() {
+		resolved, errResolve := verifier.ResolveUserEmail(c.Request.Context(), claims.Subject)
+		if errResolve != nil {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "unable to verify user email with clerk"})
+			return false
+		}
+		email = strings.TrimSpace(resolved)
+	}
+	if email == "" {
+		if headerEmail := strings.TrimSpace(c.GetHeader("X-Clerk-Email")); headerEmail != "" {
+			email = headerEmail
+		} else if existing, errGet := h.service.GetUser(c.Request.Context(), claims.Subject); errGet == nil && existing != nil {
+			email = strings.TrimSpace(existing.Email)
+		}
+	}
+	if !verifier.IsEmailAllowed(email) {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+			"error":                 formatAllowedDomainsMessage(verifier.AllowedEmailDomains()),
+			"allowed_email_domains": verifier.AllowedEmailDomains(),
+		})
+		return false
+	}
+	if claims.Email == "" && email != "" {
+		claims.Email = email
+	}
+	return true
 }
 
 func (h *Handler) matchesManagementSecret(candidate string) bool {
@@ -252,6 +304,13 @@ func (h *Handler) UpdateMyProfile(c *gin.Context) {
 	var req updateProfileRequest
 	if errDecode := decodeJSON(c.Request.Body, &req); errDecode != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
+	}
+	if verifier := h.service.Clerk(); verifier != nil && verifier.HasEmailDomainRestriction() && !verifier.IsEmailAllowed(req.Email) {
+		c.JSON(http.StatusForbidden, gin.H{
+			"error":                 formatAllowedDomainsMessage(verifier.AllowedEmailDomains()),
+			"allowed_email_domains": verifier.AllowedEmailDomains(),
+		})
 		return
 	}
 	user, errUpdate := h.service.UpdateUserEmail(c.Request.Context(), claims.Subject, req.Email)

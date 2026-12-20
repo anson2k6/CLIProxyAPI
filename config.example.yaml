@@ -1570,7 +1570,7 @@ plugins:
 # Multi-tenant authentication (Clerk), user sub API keys, workspace-level API keys,
 # user-specific limits, and per-user subscription scaffolding.
 # Can also be configured via environment variables:
-#   TENANT_ENABLED=true, CLERK_PUBLISHABLE_KEY, CLERK_JWKS_URL, CLERK_ISSUER, CLERK_ADMIN_USER_IDS, TENANT_POSTGRES_DSN
+#   TENANT_ENABLED=true, CLERK_PUBLISHABLE_KEY, CLERK_JWKS_URL, CLERK_ISSUER, CLERK_ADMIN_USER_IDS, CLERK_ALLOWED_EMAIL_DOMAINS, CLERK_SECRET_KEY, TENANT_POSTGRES_DSN
 # tenant:
 #   enabled: false
 #   clerk:
@@ -1580,6 +1580,8 @@ plugins:
 #     authorized-parties: []    # optional allowed azp origins
 #     admin-roles: ["org:admin", "admin"]
 #     admin-user-ids: []        # explicit Clerk user IDs with workspace admin privileges
+#     allowed-email-domains: [] # e.g. ["sudosapient.com"] to restrict portal & API access
+#     secret-key: ""            # optional Clerk Backend API key (CLERK_SECRET_KEY)
 #   storage:
 #     driver: "bbolt"           # "bbolt" (default) or "postgres"
 #     bbolt-path: ""            # defaults to "<auth-dir>/tenant.db"

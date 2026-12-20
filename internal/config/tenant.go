@@ -51,6 +51,16 @@ type TenantClerkConfig struct {
 	// AdminUserIDs lists explicit Clerk user IDs ("sub") granted workspace admin privileges.
 	// Additional IDs may be supplied via comma-separated CLERK_ADMIN_USER_IDS.
 	AdminUserIDs []string `yaml:"admin-user-ids,omitempty" json:"admin-user-ids,omitempty"`
+
+	// AllowedEmailDomains restricts Clerk portal and API access to users whose email
+	// belongs to one of these domains (e.g. ["sudosapient.com"]). Empty means unrestricted.
+	// Additional domains may be supplied via comma-separated CLERK_ALLOWED_EMAIL_DOMAINS.
+	AllowedEmailDomains []string `yaml:"allowed-email-domains,omitempty" json:"allowed-email-domains,omitempty"`
+
+	// SecretKey is an optional Clerk Backend API secret key (sk_test_... / sk_live_...)
+	// used to fetch authoritative user emails when JWTs omit the email claim.
+	// Falls back to CLERK_SECRET_KEY.
+	SecretKey string `yaml:"secret-key,omitempty" json:"-"`
 }
 
 // TenantStorageConfig selects the persistence backend for multi-tenant data.

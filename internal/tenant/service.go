@@ -50,6 +50,16 @@ func NewServiceFromConfig(ctx context.Context, cfg *config.Config) (*Service, er
 	if strings.TrimSpace(clerkCfg.Issuer) == "" {
 		clerkCfg.Issuer = strings.TrimSpace(os.Getenv("CLERK_ISSUER"))
 	}
+	if strings.TrimSpace(clerkCfg.SecretKey) == "" {
+		clerkCfg.SecretKey = strings.TrimSpace(os.Getenv("CLERK_SECRET_KEY"))
+	}
+	if rawDomains := strings.TrimSpace(os.Getenv("CLERK_ALLOWED_EMAIL_DOMAINS")); rawDomains != "" {
+		for _, part := range strings.Split(rawDomains, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				clerkCfg.AllowedEmailDomains = append(clerkCfg.AllowedEmailDomains, trimmed)
+			}
+		}
+	}
 	var envAdmins []string
 	if rawAdmins := strings.TrimSpace(os.Getenv("CLERK_ADMIN_USER_IDS")); rawAdmins != "" {
 		for _, part := range strings.Split(rawAdmins, ",") {

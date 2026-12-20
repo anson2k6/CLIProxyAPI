@@ -43,18 +43,27 @@ type ClerkClaims struct {
 
 // ClerkVerifier verifies Clerk session JWTs against Clerk's JWKS endpoint.
 type ClerkVerifier struct {
-	jwksURL           string
-	issuer            string
-	authorizedParties map[string]struct{}
-	adminRoles        map[string]struct{}
-	adminUserIDs      map[string]struct{}
+	jwksURL             string
+	issuer              string
+	authorizedParties   map[string]struct{}
+	adminRoles          map[string]struct{}
+	adminUserIDs        map[string]struct{}
+	allowedEmailDomains []string
+	allowedDomainSet    map[string]struct{}
+	secretKey           string
 
 	httpClient *http.Client
 	nowFunc    func() time.Time
 	cacheTTL   time.Duration
 
-	mu        sync.RWMutex
-	keys      map[string]crypto.PublicKey
+	mu         sync.RWMutex
+	keys       map[string]crypto.PublicKey
+	fetchedAt  time.Time
+	emailCache map[string]cachedClerkEmail
+}
+
+type cachedClerkEmail struct {
+	email     string
 	fetchedAt time.Time
 }
 
@@ -131,21 +140,38 @@ func NewClerkVerifier(cfg config.TenantClerkConfig, extraAdminUserIDs []string, 
 		}
 	}
 
+	allowedDomainSet := make(map[string]struct{}, len(cfg.AllowedEmailDomains))
+	allowedDomains := make([]string, 0, len(cfg.AllowedEmailDomains))
+	for _, rawDomain := range cfg.AllowedEmailDomains {
+		domain := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(rawDomain), "@"))
+		if domain == "" {
+			continue
+		}
+		if _, exists := allowedDomainSet[domain]; !exists {
+			allowedDomainSet[domain] = struct{}{}
+			allowedDomains = append(allowedDomains, domain)
+		}
+	}
+
 	if httpClient == nil {
 		// Timeout is permitted here because JWKS fetch is part of credential/auth acquisition.
 		httpClient = &http.Client{Timeout: defaultJWKSFetchLimit}
 	}
 
 	return &ClerkVerifier{
-		jwksURL:           jwksURL,
-		issuer:            issuer,
-		authorizedParties: azpSet,
-		adminRoles:        roleSet,
-		adminUserIDs:      adminUsers,
-		httpClient:        httpClient,
-		nowFunc:           time.Now,
-		cacheTTL:          defaultJWKSCacheTTL,
-		keys:              make(map[string]crypto.PublicKey),
+		jwksURL:             jwksURL,
+		issuer:              issuer,
+		authorizedParties:   azpSet,
+		adminRoles:          roleSet,
+		adminUserIDs:        adminUsers,
+		allowedEmailDomains: allowedDomains,
+		allowedDomainSet:    allowedDomainSet,
+		secretKey:           strings.TrimSpace(cfg.SecretKey),
+		httpClient:          httpClient,
+		nowFunc:             time.Now,
+		cacheTTL:            defaultJWKSCacheTTL,
+		keys:                make(map[string]crypto.PublicKey),
+		emailCache:          make(map[string]cachedClerkEmail),
 	}
 }
 
@@ -205,6 +231,115 @@ func (v *ClerkVerifier) AdminUserIDs() []string {
 		out = append(out, id)
 	}
 	return out
+}
+
+// AllowedEmailDomains returns a copy of the configured allowed email domains (e.g. ["sudosapient.com"]).
+func (v *ClerkVerifier) AllowedEmailDomains() []string {
+	if v == nil || len(v.allowedEmailDomains) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(v.allowedEmailDomains))
+	copy(out, v.allowedEmailDomains)
+	return out
+}
+
+// HasEmailDomainRestriction reports whether Clerk access is restricted to specific email domains.
+func (v *ClerkVerifier) HasEmailDomainRestriction() bool {
+	return v != nil && len(v.allowedDomainSet) > 0
+}
+
+// IsEmailAllowed reports whether email satisfies the configured allowed email domains.
+// When no allowed email domains are configured, all emails are allowed.
+func (v *ClerkVerifier) IsEmailAllowed(email string) bool {
+	if v == nil || len(v.allowedDomainSet) == 0 {
+		return true
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(email))
+	atIdx := strings.LastIndex(trimmed, "@")
+	if atIdx <= 0 || atIdx >= len(trimmed)-1 {
+		return false
+	}
+	if strings.Contains(trimmed[:atIdx], "@") {
+		return false
+	}
+	domain := trimmed[atIdx+1:]
+	_, ok := v.allowedDomainSet[domain]
+	return ok
+}
+
+// HasSecretKey reports whether a Clerk Backend API secret key is configured.
+func (v *ClerkVerifier) HasSecretKey() bool {
+	return v != nil && v.secretKey != ""
+}
+
+type clerkUserResponse struct {
+	PrimaryEmailAddressID string `json:"primary_email_address_id"`
+	EmailAddresses        []struct {
+		ID           string `json:"id"`
+		EmailAddress string `json:"email_address"`
+	} `json:"email_addresses"`
+}
+
+// ResolveUserEmail fetches the authoritative primary email for userID from Clerk's Backend API.
+// Returns ("", nil) when no Clerk secret key is configured.
+func (v *ClerkVerifier) ResolveUserEmail(ctx context.Context, userID string) (string, error) {
+	if v == nil || v.secretKey == "" {
+		return "", nil
+	}
+	uid := strings.TrimSpace(userID)
+	if uid == "" {
+		return "", fmt.Errorf("empty clerk user id")
+	}
+	now := v.nowFunc()
+	v.mu.RLock()
+	if cached, ok := v.emailCache[uid]; ok && now.Sub(cached.fetchedAt) < v.cacheTTL {
+		v.mu.RUnlock()
+		return cached.email, nil
+	}
+	v.mu.RUnlock()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, errReq := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.clerk.com/v1/users/"+uid, nil)
+	if errReq != nil {
+		return "", fmt.Errorf("create clerk user request: %w", errReq)
+	}
+	req.Header.Set("Authorization", "Bearer "+v.secretKey)
+	resp, errDo := v.httpClient.Do(req)
+	if errDo != nil {
+		return "", fmt.Errorf("fetch clerk user: %w", errDo)
+	}
+	defer func() {
+		if errClose := resp.Body.Close(); errClose != nil {
+			_ = errClose
+		}
+	}()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("clerk user endpoint returned status %d", resp.StatusCode)
+	}
+	body, errRead := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if errRead != nil {
+		return "", fmt.Errorf("read clerk user body: %w", errRead)
+	}
+	var userResp clerkUserResponse
+	if errUnmarshal := json.Unmarshal(body, &userResp); errUnmarshal != nil {
+		return "", fmt.Errorf("decode clerk user json: %w", errUnmarshal)
+	}
+	var resolved string
+	for _, entry := range userResp.EmailAddresses {
+		if entry.ID != "" && entry.ID == userResp.PrimaryEmailAddressID {
+			resolved = strings.TrimSpace(entry.EmailAddress)
+			break
+		}
+	}
+	if resolved == "" && len(userResp.EmailAddresses) > 0 {
+		resolved = strings.TrimSpace(userResp.EmailAddresses[0].EmailAddress)
+	}
+	v.mu.Lock()
+	v.emailCache[uid] = cachedClerkEmail{email: resolved, fetchedAt: now}
+	v.mu.Unlock()
+	return resolved, nil
 }
 
 type jwtHeader struct {

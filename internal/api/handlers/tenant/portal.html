@@ -314,7 +314,6 @@
     <div class="header-actions">
       <button class="btn secondary small hidden" id="previewMemberBtn">View as Member</button>
       <button class="btn secondary small hidden" id="refreshAllBtn">Refresh</button>
-      <a class="nav-link hidden" id="serverMgmtLink" href="/management.html">Legacy Management</a>
       <span id="userLabel" class="muted" style="margin:0;"></span>
       <div id="clerkUserButton"></div>
       <button class="btn secondary small hidden" id="signOutBtn">Sign Out</button>
@@ -339,6 +338,15 @@
           </div>
           <button class="btn" id="mgmtLoginBtn">Sign in as Admin</button>
         </div>
+      </div>
+    </section>
+
+    <!-- Access Denied Gate (non-allowed email domain) -->
+    <section id="accessDeniedView" class="hidden">
+      <div class="card" style="max-width:560px;margin:48px auto;">
+        <h2>Access Restricted</h2>
+        <p id="accessDeniedMsg" class="muted" style="margin-bottom:16px;"></p>
+        <button class="btn" id="accessDeniedSignOutBtn">Sign Out &amp; Switch Account</button>
       </div>
     </section>
 
@@ -837,10 +845,38 @@
       if (state.clerk && state.clerk.session) {
         const token = await state.clerk.session.getToken();
         if (token) headers["Authorization"] = "Bearer " + token;
+        const email = state.clerk?.user?.primaryEmailAddress?.emailAddress || "";
+        if (email) headers["X-Clerk-Email"] = email;
       } else if (state.mgmtSecret) {
         headers["X-Management-Key"] = state.mgmtSecret;
       }
       return headers;
+    }
+
+    function isEmailAllowedByConfig(email) {
+      const domains = (state.config && state.config.allowed_email_domains) || [];
+      if (!domains.length) return true;
+      const trimmed = String(email || "").trim().toLowerCase();
+      const atIdx = trimmed.lastIndexOf("@");
+      if (atIdx <= 0 || atIdx >= trimmed.length - 1 || trimmed.slice(0, atIdx).includes("@")) return false;
+      const domain = trimmed.slice(atIdx + 1);
+      return domains.some(d => String(d || "").trim().toLowerCase().replace(/^@/, "") === domain);
+    }
+
+    function formatAllowedDomains() {
+      const domains = (state.config && state.config.allowed_email_domains) || [];
+      return domains.map(d => "@" + String(d || "").trim().replace(/^@/, "")).filter(Boolean).join(", ");
+    }
+
+    function showAccessDenied(message) {
+      document.getElementById("authView").classList.add("hidden");
+      document.getElementById("appView").classList.add("hidden");
+      document.getElementById("refreshAllBtn").classList.add("hidden");
+      document.getElementById("previewMemberBtn").classList.add("hidden");
+      document.getElementById("signOutBtn").classList.remove("hidden");
+      document.getElementById("modeBadge").textContent = "Restricted";
+      document.getElementById("accessDeniedMsg").textContent = message;
+      document.getElementById("accessDeniedView").classList.remove("hidden");
     }
 
     async function api(method, path, body) {
@@ -1339,7 +1375,6 @@
       adminTabIds.forEach(id => document.getElementById(id).classList.toggle("hidden", !showAdmin));
       userTabIds.forEach(id => document.getElementById(id).classList.toggle("hidden", !state.isClerkUser));
       document.getElementById("tabSepPersonal").classList.toggle("hidden", !(showAdmin && state.isClerkUser));
-      document.getElementById("serverMgmtLink").classList.toggle("hidden", !showAdmin);
 
       const previewBtn = document.getElementById("previewMemberBtn");
       previewBtn.classList.toggle("hidden", !(state.isAdmin && state.isClerkUser));
@@ -1637,14 +1672,17 @@
       }
     });
 
-    document.getElementById("signOutBtn").addEventListener("click", async () => {
+    async function doSignOut() {
       sessionStorage.removeItem("cpa_mgmt_secret");
       state.mgmtSecret = "";
       if (state.clerk && state.clerk.user) {
         await state.clerk.signOut();
       }
       location.reload();
-    });
+    }
+
+    document.getElementById("signOutBtn").addEventListener("click", doSignOut);
+    document.getElementById("accessDeniedSignOutBtn").addEventListener("click", doSignOut);
 
     function loadScript(src, attrs = {}) {
       return new Promise((resolve, reject) => {
@@ -1674,6 +1712,11 @@
     async function boot() {
       const cfg = await fetch("/v8/tenant/config").then(r => r.json());
       state.config = cfg;
+      const allowedText = formatAllowedDomains();
+      if (allowedText) {
+        document.getElementById("clerkStatusMsg").textContent =
+          `Sign in with your ${allowedText} email address to view your usage, limits, and personal API keys.`;
+      }
 
       if (cfg.clerk_configured && cfg.clerk_publishable_key && cfg.clerk_frontend_api) {
         try {
@@ -1685,9 +1728,27 @@
           });
           state.clerk = clerk;
           if (clerk.user) {
+            const primaryEmail = clerk.user?.primaryEmailAddress?.emailAddress || "";
+            if (!isEmailAllowedByConfig(primaryEmail)) {
+              document.getElementById("userLabel").textContent = primaryEmail || clerk.user.id;
+              clerk.mountUserButton(document.getElementById("clerkUserButton"));
+              showAccessDenied(
+                `Only ${allowedText} email addresses are allowed to access this portal. ` +
+                (primaryEmail ? `You are currently signed in as ${primaryEmail}.` : "Your account does not have an allowed email address.")
+              );
+              return;
+            }
             state.isClerkUser = true;
             clerk.mountUserButton(document.getElementById("clerkUserButton"));
-            await refreshApp();
+            try {
+              await refreshApp();
+            } catch (err) {
+              if (allowedText && /restricted to|email/i.test(err.message || "")) {
+                showAccessDenied(err.message);
+                return;
+              }
+              throw err;
+            }
             return;
           }
           document.getElementById("modeBadge").textContent = "Clerk Ready";
