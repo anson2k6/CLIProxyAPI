@@ -68,6 +68,13 @@ func NewServiceFromConfig(ctx context.Context, cfg *config.Config) (*Service, er
 			}
 		}
 	}
+	if rawAdminEmails := strings.TrimSpace(os.Getenv("CLERK_ADMIN_EMAILS")); rawAdminEmails != "" {
+		for _, part := range strings.Split(rawAdminEmails, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				clerkCfg.AdminEmails = append(clerkCfg.AdminEmails, trimmed)
+			}
+		}
+	}
 	clerkVerifier := NewClerkVerifier(clerkCfg, envAdmins, nil)
 
 	// Resolve storage backend: Postgres if explicitly selected or DSN provided, else bbolt.

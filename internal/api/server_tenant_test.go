@@ -68,6 +68,7 @@ func TestTenantEndToEndFlow(t *testing.T) {
 		JWKSURL:             jwksSrv.URL,
 		Issuer:              issuer,
 		AdminRoles:          []string{"org:admin"},
+		AdminEmails:         []string{"sabari@sudosapient.com"},
 		AllowedEmailDomains: []string{"sudosapient.com"},
 	}, nil, jwksSrv.Client())
 	svc := tenantcore.NewService(store, verifier, tenantcore.UserLimits{}, tenantcore.DefaultPlanID)
@@ -455,6 +456,17 @@ func TestTenantEndToEndFlow(t *testing.T) {
 	}
 	if rec := doReq(http.MethodGet, "/v8/tenant/admin/providers/accounts", "Bearer "+adminJWT, nil); rec.Code != http.StatusOK {
 		t.Fatalf("admin provider accounts status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 14. User listed in AdminEmails is granted admin access automatically on login.
+	emailAdminJWT := signJWT(map[string]any{
+		"sub":   "user_sabari_1",
+		"iss":   issuer,
+		"exp":   now.Add(time.Hour).Unix(),
+		"email": "sabari@sudosapient.com",
+	})
+	if rec := doReq(http.MethodGet, "/v8/tenant/admin/users", "Bearer "+emailAdminJWT, nil); rec.Code != http.StatusOK {
+		t.Fatalf("admin-email user expected 200 on /v8/tenant/admin/users, got %d body=%s", rec.Code, rec.Body.String())
 	}
 
 	// Verify Stop succeeds cleanly.

@@ -205,17 +205,20 @@ func formatAllowedDomainsMessage(domains []string) string {
 }
 
 func (h *Handler) enforceClerkEmailDomain(c *gin.Context, verifier *tenantcore.ClerkVerifier, claims *tenantcore.ClerkClaims) bool {
-	if verifier == nil || !verifier.HasEmailDomainRestriction() {
+	if verifier == nil {
 		return true
 	}
 	email := strings.TrimSpace(claims.Email)
 	if email == "" && verifier.HasSecretKey() {
 		resolved, errResolve := verifier.ResolveUserEmail(c.Request.Context(), claims.Subject)
 		if errResolve != nil {
-			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "unable to verify user email with clerk"})
-			return false
+			if verifier.HasEmailDomainRestriction() {
+				c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "unable to verify user email with clerk"})
+				return false
+			}
+		} else {
+			email = strings.TrimSpace(resolved)
 		}
-		email = strings.TrimSpace(resolved)
 	}
 	if email == "" {
 		if headerEmail := strings.TrimSpace(c.GetHeader("X-Clerk-Email")); headerEmail != "" {
@@ -224,7 +227,7 @@ func (h *Handler) enforceClerkEmailDomain(c *gin.Context, verifier *tenantcore.C
 			email = strings.TrimSpace(existing.Email)
 		}
 	}
-	if !verifier.IsEmailAllowed(email) {
+	if verifier.HasEmailDomainRestriction() && !verifier.IsEmailAllowed(email) {
 		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
 			"error":                 formatAllowedDomainsMessage(verifier.AllowedEmailDomains()),
 			"allowed_email_domains": verifier.AllowedEmailDomains(),
@@ -521,7 +524,7 @@ func (h *Handler) ListUsers(c *gin.Context) {
 	enriched := make([]adminUserEntry, 0, len(users))
 	adminUsers := make([]adminUserEntry, 0)
 	for _, u := range users {
-		isAdmin := verifier != nil && (verifier.IsAdminUserID(u.ID) || verifier.IsAdminRole(u.Role))
+		isAdmin := verifier != nil && (verifier.IsAdminUserID(u.ID) || verifier.IsAdminRole(u.Role) || verifier.IsAdminEmail(u.Email))
 		entry := adminUserEntry{User: u, IsAdmin: isAdmin}
 		enriched = append(enriched, entry)
 		if isAdmin {
@@ -862,7 +865,7 @@ func (h *Handler) GetAdminOverallUsage(c *gin.Context) {
 		addUsageSummary(&usersTotal, uUsage)
 		addUsageSummary(&overall, uUsage)
 
-		isAdmin := verifier != nil && (verifier.IsAdminUserID(u.ID) || verifier.IsAdminRole(u.Role))
+		isAdmin := verifier != nil && (verifier.IsAdminUserID(u.ID) || verifier.IsAdminRole(u.Role) || verifier.IsAdminEmail(u.Email))
 		byUser = append(byUser, userUsageBreakdown{
 			User:            u,
 			IsAdmin:         isAdmin,

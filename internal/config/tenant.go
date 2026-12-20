@@ -52,6 +52,10 @@ type TenantClerkConfig struct {
 	// Additional IDs may be supplied via comma-separated CLERK_ADMIN_USER_IDS.
 	AdminUserIDs []string `yaml:"admin-user-ids,omitempty" json:"admin-user-ids,omitempty"`
 
+	// AdminEmails lists explicit email addresses granted workspace admin privileges.
+	// Additional emails may be supplied via comma-separated CLERK_ADMIN_EMAILS.
+	AdminEmails []string `yaml:"admin-emails,omitempty" json:"admin-emails,omitempty"`
+
 	// AllowedEmailDomains restricts Clerk portal and API access to users whose email
 	// belongs to one of these domains (e.g. ["sudosapient.com"]). Empty means unrestricted.
 	// Additional domains may be supplied via comma-separated CLERK_ALLOWED_EMAIL_DOMAINS.

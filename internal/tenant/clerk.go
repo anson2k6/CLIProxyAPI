@@ -48,6 +48,7 @@ type ClerkVerifier struct {
 	authorizedParties   map[string]struct{}
 	adminRoles          map[string]struct{}
 	adminUserIDs        map[string]struct{}
+	adminEmails         map[string]struct{}
 	allowedEmailDomains []string
 	allowedDomainSet    map[string]struct{}
 	secretKey           string
@@ -140,6 +141,13 @@ func NewClerkVerifier(cfg config.TenantClerkConfig, extraAdminUserIDs []string, 
 		}
 	}
 
+	adminEmails := make(map[string]struct{}, len(cfg.AdminEmails))
+	for _, email := range cfg.AdminEmails {
+		if trimmed := strings.ToLower(strings.TrimSpace(email)); trimmed != "" {
+			adminEmails[trimmed] = struct{}{}
+		}
+	}
+
 	allowedDomainSet := make(map[string]struct{}, len(cfg.AllowedEmailDomains))
 	allowedDomains := make([]string, 0, len(cfg.AllowedEmailDomains))
 	for _, rawDomain := range cfg.AllowedEmailDomains {
@@ -164,6 +172,7 @@ func NewClerkVerifier(cfg config.TenantClerkConfig, extraAdminUserIDs []string, 
 		authorizedParties:   azpSet,
 		adminRoles:          roleSet,
 		adminUserIDs:        adminUsers,
+		adminEmails:         adminEmails,
 		allowedEmailDomains: allowedDomains,
 		allowedDomainSet:    allowedDomainSet,
 		secretKey:           strings.TrimSpace(cfg.SecretKey),
@@ -187,7 +196,7 @@ func (v *ClerkVerifier) IsAdmin(claims *ClerkClaims) bool {
 	if v == nil || claims == nil {
 		return false
 	}
-	if v.IsAdminUserID(claims.Subject) {
+	if v.IsAdminUserID(claims.Subject) || v.IsAdminEmail(claims.Email) {
 		return true
 	}
 	if role := strings.ToLower(strings.TrimSpace(claims.OrgRole)); role != "" {
@@ -209,6 +218,15 @@ func (v *ClerkVerifier) IsAdminUserID(userID string) bool {
 		return false
 	}
 	_, ok := v.adminUserIDs[strings.TrimSpace(userID)]
+	return ok
+}
+
+// IsAdminEmail reports whether email is explicitly listed in admin-emails.
+func (v *ClerkVerifier) IsAdminEmail(email string) bool {
+	if v == nil || len(v.adminEmails) == 0 {
+		return false
+	}
+	_, ok := v.adminEmails[strings.ToLower(strings.TrimSpace(email))]
 	return ok
 }
 
