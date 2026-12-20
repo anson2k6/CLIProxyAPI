@@ -144,6 +144,9 @@ func TestTenantEndToEndFlow(t *testing.T) {
 	if bytes.Contains(portalRec.Body.Bytes(), []byte("Legacy Management")) || bytes.Contains(portalRec.Body.Bytes(), []byte("serverMgmtLink")) {
 		t.Fatalf("GET /portal should not expose Legacy Management link")
 	}
+	if bytes.Contains(portalRec.Body.Bytes(), []byte("planIdInput")) || bytes.Contains(portalRec.Body.Bytes(), []byte("savePlanBtn")) {
+		t.Fatalf("GET /portal should not expose manual Plan ID creation form")
+	}
 	cfgRec := doReq(http.MethodGet, "/v8/tenant/config", "", nil)
 	if cfgRec.Code != http.StatusOK {
 		t.Fatalf("GET /v8/tenant/config status=%d body=%s", cfgRec.Code, cfgRec.Body.String())
@@ -327,6 +330,7 @@ func TestTenantEndToEndFlow(t *testing.T) {
 		return []management.ProviderQuota{{
 			Provider: "claude",
 			Account:  "owner@sudosapient.dev",
+			Plan:     "Ultra",
 			Windows:  []management.ProviderQuotaWindow{{Label: "Weekly", UsedPercent: &used}},
 		}}
 	})
@@ -357,6 +361,47 @@ func TestTenantEndToEndFlow(t *testing.T) {
 	}
 	if rec := doReq(http.MethodGet, "/v8/tenant/admin/provider-quota?refresh=1", "Bearer "+adminJWT, nil); rec.Code != http.StatusOK || fetches != 2 {
 		t.Fatalf("admin provider quota refresh expected 200 and fetches=2, got status=%d fetches=%d", rec.Code, fetches)
+	}
+
+	// 10b. Admin plans endpoint auto-syncs plans from connected provider accounts with provider + account metadata.
+	plansRec := doReq(http.MethodGet, "/v8/tenant/admin/plans", "Bearer "+adminJWT, nil)
+	if plansRec.Code != http.StatusOK {
+		t.Fatalf("admin list plans status=%d body=%s", plansRec.Code, plansRec.Body.String())
+	}
+	var plansResp struct {
+		Plans []struct {
+			ID       string `json:"id"`
+			Name     string `json:"name"`
+			Provider string `json:"provider"`
+			Account  string `json:"account"`
+			Active   bool   `json:"active"`
+		} `json:"plans"`
+	}
+	if err := json.Unmarshal(plansRec.Body.Bytes(), &plansResp); err != nil {
+		t.Fatalf("unmarshal admin plans: %v", err)
+	}
+	foundSyncedPlan := false
+	for _, p := range plansResp.Plans {
+		if p.ID == "claude-ultra-owner-sudosapient-dev" && p.Name == "Ultra" && p.Provider == "claude" && p.Account == "owner@sudosapient.dev" && p.Active {
+			foundSyncedPlan = true
+			break
+		}
+	}
+	if !foundSyncedPlan {
+		t.Fatalf("expected auto-synced provider account plan in /v8/tenant/admin/plans, got %s", plansRec.Body.String())
+	}
+	// Assigning the auto-synced plan to a non-admin user must not leak upstream account email in /v8/tenant/me/subscription.
+	assignSyncedRec := doReq(http.MethodPut, "/v8/tenant/admin/users/user_member_1/subscription", "Bearer "+adminJWT, map[string]any{
+		"plan_id":  "claude-ultra-owner-sudosapient-dev",
+		"status":   "active",
+		"enforced": false,
+	})
+	if assignSyncedRec.Code != http.StatusOK {
+		t.Fatalf("assign synced plan status=%d body=%s", assignSyncedRec.Code, assignSyncedRec.Body.String())
+	}
+	mySubRec := doReq(http.MethodGet, "/v8/tenant/me/subscription", "Bearer "+userJWT, nil)
+	if mySubRec.Code != http.StatusOK || bytes.Contains(mySubRec.Body.Bytes(), []byte("owner@sudosapient.dev")) {
+		t.Fatalf("member /me/subscription should not leak upstream account email, status=%d body=%s", mySubRec.Code, mySubRec.Body.String())
 	}
 
 	// 11. Admin overall usage endpoint aggregates all users + workspace keys; non-admin gets 403.

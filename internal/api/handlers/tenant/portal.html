@@ -638,18 +638,14 @@
       <!-- ADMIN: Plans & Subscriptions -->
       <div class="tab-panel hidden" id="panel-admin-plans">
         <div class="card">
-          <h2>Subscription Plans &amp; Per-User Assignment</h2>
-          <p class="muted">Define plans and assign separate subscriptions per user. Leave <code>Enforce Plan Limits</code> set to No while subscriptions are unused.</p>
-          <div class="row" style="margin-bottom:16px;">
-            <div class="field"><label>Plan ID</label><input id="planIdInput" placeholder="e.g. pro" /></div>
-            <div class="field"><label>Name</label><input id="planNameInput" placeholder="e.g. Pro" /></div>
-            <div class="field"><label>Req/Day</label><input id="planRpdInput" type="number" min="0" value="0" /></div>
-            <div class="field"><label>Tok/Day</label><input id="planTpdInput" type="number" min="0" value="0" /></div>
-            <button class="btn" id="savePlanBtn">Save Plan</button>
+          <div class="card-header">
+            <h2>Subscription Plans &amp; Per-User Assignment</h2>
+            <button class="btn secondary small" id="refreshPlansBtn">Sync from Provider Accounts</button>
           </div>
+          <p class="muted">Plans are automatically created from connected upstream provider accounts that have a plan. Assign separate subscriptions per user below (leave <code>Enforce Plan Limits</code> set to No while subscriptions are unused).</p>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>Plan ID</th><th>Name</th><th>Limits</th><th>Status</th></tr></thead>
+              <thead><tr><th>Provider</th><th>Account</th><th>Plan ID</th><th>Plan</th><th>Limits</th><th>Status</th></tr></thead>
               <tbody id="plansTable"></tbody>
             </table>
           </div>
@@ -1203,26 +1199,53 @@
       document.getElementById("subUserSelect").innerHTML = userOpts;
 
       // 5. Plans panel
-      state.plans = plansData.plans || [];
-      const pBody = document.getElementById("plansTable");
-      pBody.innerHTML = "";
-      for (const p of state.plans) {
-        const tr = document.createElement("tr");
-        tr.innerHTML = `
-          <td><code>${escapeHtml(p.id)}</code></td>
-          <td>${escapeHtml(p.name)}</td>
-          <td>RPM: ${fmtLimit(p.limits?.requests_per_minute)}, Day: ${fmtLimit(p.limits?.requests_per_day)}, Tok/Day: ${fmtLimit(p.limits?.tokens_per_day)}</td>
-          <td>${p.active ? '<span class="badge green">Active</span>' : '<span class="badge">Inactive</span>'}</td>
-        `;
-        pBody.appendChild(tr);
-      }
-      document.getElementById("subPlanSelect").innerHTML = state.plans.length
-        ? state.plans.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.id)})</option>`).join("")
-        : '<option value="free">Default (free)</option>';
+      renderPlans(plansData.plans || []);
 
       if (state.selectedUserForKeys) {
         await loadAdminUserKeys(state.selectedUserForKeys.id, state.selectedUserForKeys.label);
       }
+    }
+
+    function renderPlans(plans) {
+      state.plans = plans || [];
+      const pBody = document.getElementById("plansTable");
+      pBody.innerHTML = "";
+      if (state.plans.length === 0) {
+        pBody.innerHTML = '<tr><td colspan="6" class="muted">No plans yet. Connect an upstream provider account with a plan in the Provider Accounts tab.</td></tr>';
+      } else {
+        for (const p of state.plans) {
+          const providerKey = (p.provider || p.metadata?.provider || "").toLowerCase();
+          const providerLabel = providerKey ? (providerNames[providerKey] || p.provider || p.metadata?.provider) : "—";
+          const accountLabel = p.account || p.metadata?.account || "—";
+          const tr = document.createElement("tr");
+          tr.innerHTML = `
+            <td>${escapeHtml(providerLabel)}</td>
+            <td>${accountLabel === "—" ? '<span class="muted">—</span>' : `<strong>${escapeHtml(accountLabel)}</strong>`}</td>
+            <td><code>${escapeHtml(p.id)}</code></td>
+            <td><strong>${escapeHtml(p.name)}</strong></td>
+            <td>RPM: ${fmtLimit(p.limits?.requests_per_minute)}, Day: ${fmtLimit(p.limits?.requests_per_day)}, Tok/Day: ${fmtLimit(p.limits?.tokens_per_day)}</td>
+            <td>${p.active ? '<span class="badge green">Active</span>' : '<span class="badge">Inactive</span>'}</td>
+          `;
+          pBody.appendChild(tr);
+        }
+      }
+      document.getElementById("subPlanSelect").innerHTML = state.plans.length
+        ? state.plans.map(p => {
+            const providerKey = (p.provider || p.metadata?.provider || "").toLowerCase();
+            const providerLabel = providerKey ? (providerNames[providerKey] || p.provider || p.metadata?.provider) : "";
+            const accountLabel = p.account || p.metadata?.account || "";
+            const label = providerLabel
+              ? `${providerLabel} · ${p.name}${accountLabel ? ` (${accountLabel})` : ""}`
+              : `${p.name} (${p.id})`;
+            return `<option value="${escapeHtml(p.id)}">${escapeHtml(label)}</option>`;
+          }).join("")
+        : '<option value="free">Default (free)</option>';
+    }
+
+    async function loadPlans(forceRefresh = false) {
+      const path = "/v8/tenant/admin/plans" + (forceRefresh ? "?refresh=1" : "");
+      const plansData = await api("GET", path);
+      renderPlans(plansData.plans || []);
     }
 
     async function loadAdminUserKeys(userId, label) {
@@ -1318,6 +1341,7 @@
           document.getElementById("oauthStatusMsg").innerHTML = '<span class="badge green">Connected successfully!</span> Refreshing accounts &amp; quota…';
           showToast((providerNames[state.oauth.provider] || state.oauth.provider) + " account connected!");
           await Promise.all([loadProviderAccounts(), loadProviderQuota(true)]);
+          await loadPlans(false);
           return;
         }
         if (data.status === "error") {
@@ -1503,21 +1527,8 @@
       } catch (err) { showToast(err.message); }
     });
 
-    document.getElementById("savePlanBtn").addEventListener("click", async () => {
-      try {
-        const id = document.getElementById("planIdInput").value.trim();
-        if (!id) return showToast("Plan ID is required");
-        await api("PUT", "/v8/tenant/admin/plans/" + encodeURIComponent(id), {
-          name: document.getElementById("planNameInput").value.trim() || id,
-          active: true,
-          limits: {
-            requests_per_day: parseInt(document.getElementById("planRpdInput").value, 10) || 0,
-            tokens_per_day: parseInt(document.getElementById("planTpdInput").value, 10) || 0,
-          },
-        });
-        showToast("Plan saved");
-        await loadAdminPanels();
-      } catch (err) { showToast(err.message); }
+    document.getElementById("refreshPlansBtn").addEventListener("click", async () => {
+      try { await loadPlans(true); showToast("Plans synced from provider accounts"); } catch (err) { showToast(err.message); }
     });
 
     document.getElementById("assignSubBtn").addEventListener("click", async () => {
@@ -1574,6 +1585,7 @@
         input.value = "";
         showToast("Provider credential uploaded");
         await Promise.all([loadProviderAccounts(), loadProviderQuota(true)]);
+        await loadPlans(false);
       } catch (err) { showToast(err.message); }
     });
 
@@ -1643,6 +1655,7 @@
           await api("PATCH", "/v8/tenant/admin/providers/accounts/status", { name: toggleProvider, disabled: nextDisabled });
           showToast(nextDisabled ? "Account disabled" : "Account enabled");
           await Promise.all([loadProviderAccounts(), loadProviderQuota(true)]);
+          await loadPlans(false);
         } catch (err) { showToast(err.message); }
       }
       const deleteProvider = e.target.dataset.deleteProvider;
@@ -1652,6 +1665,7 @@
           await api("DELETE", "/v8/tenant/admin/providers/accounts?name=" + encodeURIComponent(deleteProvider));
           showToast("Provider account removed");
           await Promise.all([loadProviderAccounts(), loadProviderQuota(true)]);
+          await loadPlans(false);
         } catch (err) { showToast(err.message); }
       }
     });

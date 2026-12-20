@@ -1,6 +1,7 @@
 package tenant
 
 import (
+	"context"
 	"crypto/subtle"
 	"errors"
 	"io"
@@ -278,12 +279,14 @@ func (h *Handler) GetMe(c *gin.Context) {
 		return
 	}
 	var plan *tenantcore.SubscriptionPlan
+	isAdmin := h.service.Clerk().IsAdmin(claims)
 	if sub != nil && sub.PlanID != "" {
 		plan, _ = h.service.GetPlan(ctx, sub.PlanID)
+		plan = sanitizePlanForUser(plan, isAdmin)
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"user":             user,
-		"is_admin":         h.service.Clerk().IsAdmin(claims),
+		"is_admin":         isAdmin,
 		"effective_limits": limits,
 		"usage":            usageSummary,
 		"subscription":     sub,
@@ -425,8 +428,10 @@ func (h *Handler) GetMySubscription(c *gin.Context) {
 		return
 	}
 	var plan *tenantcore.SubscriptionPlan
+	isAdmin := h.service.Clerk() != nil && h.service.Clerk().IsAdmin(claims)
 	if sub != nil && sub.PlanID != "" {
 		plan, _ = h.service.GetPlan(ctx, sub.PlanID)
+		plan = sanitizePlanForUser(plan, isAdmin)
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"subscription": sub,
@@ -595,15 +600,155 @@ func (h *Handler) SetUserDisabled(c *gin.Context) {
 }
 
 func (h *Handler) ListPlans(c *gin.Context) {
-	plans, errList := h.service.ListPlans(c.Request.Context())
+	ctx := c.Request.Context()
+	force := strings.EqualFold(strings.TrimSpace(c.Query("refresh")), "1") ||
+		strings.EqualFold(strings.TrimSpace(c.Query("refresh")), "true")
+	h.syncProviderAccountPlans(ctx, force)
+
+	plans, errList := h.service.ListPlans(ctx)
 	if errList != nil {
 		writeServiceError(c, errList)
 		return
 	}
-	if plans == nil {
-		plans = []*tenantcore.SubscriptionPlan{}
+	type adminPlanEntry struct {
+		*tenantcore.SubscriptionPlan
+		Provider string `json:"provider,omitempty"`
+		Account  string `json:"account,omitempty"`
 	}
-	c.JSON(http.StatusOK, gin.H{"plans": plans})
+	entries := make([]adminPlanEntry, 0, len(plans))
+	for _, p := range plans {
+		if p == nil {
+			continue
+		}
+		entry := adminPlanEntry{SubscriptionPlan: p}
+		if p.Metadata != nil {
+			entry.Provider = strings.TrimSpace(p.Metadata["provider"])
+			entry.Account = strings.TrimSpace(p.Metadata["account"])
+		}
+		entries = append(entries, entry)
+	}
+	c.JSON(http.StatusOK, gin.H{"plans": entries})
+}
+
+func (h *Handler) syncProviderAccountPlans(ctx context.Context, forceRefresh bool) {
+	if h == nil || h.service == nil {
+		return
+	}
+	quotas, _, ok := h.providerQuotas(ctx, forceRefresh)
+	if !ok {
+		return
+	}
+	seenIDs := make(map[string]struct{}, len(quotas))
+	for _, q := range quotas {
+		planName := strings.TrimSpace(q.Plan)
+		if planName == "" {
+			continue
+		}
+		planID := buildProviderPlanID(q.Provider, planName, q.Account)
+		if planID == "" {
+			continue
+		}
+		seenIDs[planID] = struct{}{}
+
+		existing, errGet := h.service.GetPlan(ctx, planID)
+		var plan *tenantcore.SubscriptionPlan
+		if errGet == nil && existing != nil {
+			cloned := *existing
+			meta := make(map[string]string, len(existing.Metadata)+4)
+			for k, v := range existing.Metadata {
+				meta[k] = v
+			}
+			meta["source"] = "provider_account"
+			meta["provider"] = strings.TrimSpace(q.Provider)
+			meta["account"] = strings.TrimSpace(q.Account)
+			meta["account_plan"] = planName
+			cloned.Name = planName
+			cloned.Active = !q.Disabled
+			cloned.Metadata = meta
+			plan = &cloned
+		} else {
+			plan = &tenantcore.SubscriptionPlan{
+				ID:          planID,
+				Name:        planName,
+				Description: "Auto-synced from connected " + providerDisplayName(q.Provider) + " account.",
+				Active:      !q.Disabled,
+				Metadata: map[string]string{
+					"source":       "provider_account",
+					"provider":     strings.TrimSpace(q.Provider),
+					"account":      strings.TrimSpace(q.Account),
+					"account_plan": planName,
+				},
+			}
+		}
+		_, _ = h.service.UpsertPlan(ctx, plan)
+	}
+
+	existingPlans, errList := h.service.ListPlans(ctx)
+	if errList != nil {
+		return
+	}
+	for _, p := range existingPlans {
+		if p == nil || p.Metadata == nil || p.Metadata["source"] != "provider_account" {
+			continue
+		}
+		if _, stillPresent := seenIDs[p.ID]; !stillPresent && p.Active {
+			cloned := *p
+			cloned.Active = false
+			_, _ = h.service.UpsertPlan(ctx, &cloned)
+		}
+	}
+}
+
+func sanitizePlanSlug(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	prevDash := false
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+func buildProviderPlanID(provider, planName, account string) string {
+	parts := make([]string, 0, 3)
+	if p := sanitizePlanSlug(provider); p != "" {
+		parts = append(parts, p)
+	}
+	if pl := sanitizePlanSlug(planName); pl != "" {
+		parts = append(parts, pl)
+	}
+	if acc := sanitizePlanSlug(account); acc != "" {
+		parts = append(parts, acc)
+	}
+	return strings.Join(parts, "-")
+}
+
+func sanitizePlanForUser(plan *tenantcore.SubscriptionPlan, isAdmin bool) *tenantcore.SubscriptionPlan {
+	if plan == nil || isAdmin || plan.Metadata == nil {
+		return plan
+	}
+	if _, hasAccount := plan.Metadata["account"]; !hasAccount {
+		return plan
+	}
+	cloned := *plan
+	meta := make(map[string]string, len(plan.Metadata))
+	for k, v := range plan.Metadata {
+		if k == "account" {
+			continue
+		}
+		meta[k] = v
+	}
+	cloned.Metadata = meta
+	return &cloned
 }
 
 func (h *Handler) UpsertPlan(c *gin.Context) {
