@@ -312,6 +312,7 @@
       <span class="badge" id="modeBadge">Loading</span>
     </div>
     <div class="header-actions">
+      <button class="btn secondary small hidden" id="previewMemberBtn">View as Member</button>
       <button class="btn secondary small hidden" id="refreshAllBtn">Refresh</button>
       <a class="nav-link hidden" id="serverMgmtLink" href="/management.html">Legacy Management</a>
       <span id="userLabel" class="muted" style="margin:0;"></span>
@@ -748,6 +749,7 @@
       mgmtSecret: sessionStorage.getItem("cpa_mgmt_secret") || "",
       isClerkUser: false,
       isAdmin: false,
+      previewAsMember: false,
       me: null,
       activeTab: "",
       users: [],
@@ -1329,6 +1331,32 @@
       }
     }
 
+    function applyRoleView() {
+      const showAdmin = state.isAdmin && !state.previewAsMember;
+      const adminTabIds = ["tabAdminOverall", "tabAdminUsers", "tabWsKeys", "tabAdminProviders", "tabAdminPlans"];
+      const userTabIds = ["tabMyUsage", "tabMyKeys", "tabMySub"];
+
+      adminTabIds.forEach(id => document.getElementById(id).classList.toggle("hidden", !showAdmin));
+      userTabIds.forEach(id => document.getElementById(id).classList.toggle("hidden", !state.isClerkUser));
+      document.getElementById("tabSepPersonal").classList.toggle("hidden", !(showAdmin && state.isClerkUser));
+      document.getElementById("serverMgmtLink").classList.toggle("hidden", !showAdmin);
+
+      const previewBtn = document.getElementById("previewMemberBtn");
+      previewBtn.classList.toggle("hidden", !(state.isAdmin && state.isClerkUser));
+      previewBtn.textContent = state.previewAsMember ? "Exit Member View" : "View as Member";
+
+      if (state.isClerkUser) {
+        document.getElementById("modeBadge").textContent = state.isAdmin
+          ? (state.previewAsMember ? "Member (Preview)" : "Admin")
+          : "Member";
+      }
+
+      const adminTabs = new Set(["admin-overall", "admin-users", "ws-keys", "admin-providers", "admin-plans"]);
+      if (!state.activeTab || (!showAdmin && adminTabs.has(state.activeTab))) {
+        switchTab(showAdmin ? "admin-overall" : "my-usage");
+      }
+    }
+
     // ---- Main App Bootstrap & Refresh ----
     async function refreshApp() {
       updateBaseUrlDisplays();
@@ -1344,19 +1372,7 @@
         document.getElementById("userLabel").textContent = "management-admin";
       }
 
-      // Show only the tabs appropriate for the user's role.
-      const adminTabIds = ["tabAdminOverall", "tabAdminUsers", "tabWsKeys", "tabAdminProviders", "tabAdminPlans"];
-      const userTabIds = ["tabMyUsage", "tabMyKeys", "tabMySub"];
-
-      adminTabIds.forEach(id => document.getElementById(id).classList.toggle("hidden", !state.isAdmin));
-      userTabIds.forEach(id => document.getElementById(id).classList.toggle("hidden", !state.isClerkUser));
-      document.getElementById("tabSepPersonal").classList.toggle("hidden", !(state.isAdmin && state.isClerkUser));
-      document.getElementById("serverMgmtLink").classList.toggle("hidden", !state.isAdmin);
-
-      // Pick default tab on initial load.
-      if (!state.activeTab) {
-        switchTab(state.isAdmin ? "admin-overall" : "my-usage");
-      }
+      applyRoleView();
 
       if (state.isAdmin) {
         await Promise.all([
@@ -1368,6 +1384,12 @@
     }
 
     // ---- Event Handlers ----
+    document.getElementById("previewMemberBtn").addEventListener("click", () => {
+      state.previewAsMember = !state.previewAsMember;
+      state.activeTab = state.previewAsMember ? "my-usage" : "admin-overall";
+      applyRoleView();
+      showToast(state.previewAsMember ? "Viewing portal as a normal Member" : "Switched back to Admin view");
+    });
     document.getElementById("refreshAllBtn").addEventListener("click", async () => {
       try {
         await refreshApp();
