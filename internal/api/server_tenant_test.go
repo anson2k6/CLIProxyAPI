@@ -137,16 +137,10 @@ func TestTenantEndToEndFlow(t *testing.T) {
 		return rec
 	}
 
-	// 0. Embedded /portal UI and public /v8/tenant/config endpoint work without auth.
+	// 0. Legacy /portal route is removed; public /v8/tenant/config endpoint works without auth.
 	portalRec := doReq(http.MethodGet, "/portal", "", nil)
-	if portalRec.Code != http.StatusOK || !bytes.Contains(portalRec.Body.Bytes(), []byte("CLIProxyAPI Portal")) {
-		t.Fatalf("GET /portal status=%d bodyLen=%d", portalRec.Code, portalRec.Body.Len())
-	}
-	if bytes.Contains(portalRec.Body.Bytes(), []byte("Legacy Management")) || bytes.Contains(portalRec.Body.Bytes(), []byte("serverMgmtLink")) {
-		t.Fatalf("GET /portal should not expose Legacy Management link")
-	}
-	if bytes.Contains(portalRec.Body.Bytes(), []byte("planIdInput")) || bytes.Contains(portalRec.Body.Bytes(), []byte("savePlanBtn")) {
-		t.Fatalf("GET /portal should not expose manual Plan ID creation form")
+	if portalRec.Code != http.StatusNotFound {
+		t.Fatalf("GET /portal expected 404 after removal, got %d", portalRec.Code)
 	}
 	cfgRec := doReq(http.MethodGet, "/v8/tenant/config", "", nil)
 	if cfgRec.Code != http.StatusOK {

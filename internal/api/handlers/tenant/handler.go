@@ -50,13 +50,11 @@ func NewHandler(service *tenantcore.Service, managementSecretFn func() string) *
 	}
 }
 
-// RegisterRoutes attaches all /v8/tenant routes and the embedded /portal UI to router.
+// RegisterRoutes attaches all /v8/tenant routes to router.
 func (h *Handler) RegisterRoutes(router gin.IRouter) {
 	if h == nil || h.service == nil || router == nil {
 		return
 	}
-	router.GET("/portal", h.ServePortal)
-	router.GET("/portal/", h.ServePortal)
 
 	group := router.Group("/v8/tenant")
 	group.GET("/config", h.GetPublicConfig)
