@@ -288,6 +288,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	s.mgmt = managementHandlers.NewHandler(cfg, configFilePath, authManager)
 	if s.tenantHandler != nil {
 		s.tenantHandler.SetManagementHandler(s.mgmt)
+		s.mgmt.SetExternalAuthVerifier(s.tenantHandler.VerifyClerkAdminRequest)
 		// PROVIDER_QUOTA_REMOTE_URL + PROVIDER_QUOTA_REMOTE_MANAGEMENT_KEY read quota from another
 		// CLIProxyAPI server's management API instead of this server's own credentials.
 		remoteQuotaURL := strings.TrimSpace(os.Getenv("PROVIDER_QUOTA_REMOTE_URL"))

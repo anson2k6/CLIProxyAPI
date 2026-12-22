@@ -240,6 +240,53 @@ func (h *Handler) enforceClerkEmailDomain(c *gin.Context, verifier *tenantcore.C
 	return true
 }
 
+// VerifyClerkAdminRequest validates a bearer token as a Clerk workspace admin JWT
+// without writing an HTTP response, allowing management middleware to fall back to
+// management-key authentication when the bearer token is not a Clerk admin JWT.
+func (h *Handler) VerifyClerkAdminRequest(c *gin.Context, token string) bool {
+	if h == nil || h.service == nil || c == nil {
+		return false
+	}
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return false
+	}
+	verifier := h.service.Clerk()
+	if verifier == nil {
+		return false
+	}
+	claims, errVerify := verifier.VerifyToken(c.Request.Context(), token)
+	if errVerify != nil {
+		return false
+	}
+	email := strings.TrimSpace(claims.Email)
+	if email == "" && verifier.HasSecretKey() {
+		if resolved, errResolve := verifier.ResolveUserEmail(c.Request.Context(), claims.Subject); errResolve == nil {
+			email = strings.TrimSpace(resolved)
+		}
+	}
+	if email == "" {
+		if headerEmail := strings.TrimSpace(c.GetHeader("X-Clerk-Email")); headerEmail != "" {
+			email = headerEmail
+		} else if existing, errGet := h.service.GetUser(c.Request.Context(), claims.Subject); errGet == nil && existing != nil {
+			email = strings.TrimSpace(existing.Email)
+		}
+	}
+	if verifier.HasEmailDomainRestriction() && !verifier.IsEmailAllowed(email) {
+		return false
+	}
+	if claims.Email == "" && email != "" {
+		claims.Email = email
+	}
+	if !verifier.IsAdmin(claims) {
+		return false
+	}
+	_, _, _ = h.service.EnsureUserFromClerk(c.Request.Context(), claims)
+	c.Set(ctxKeyClerkClaims, claims)
+	c.Set(ctxKeyActorID, claims.Subject)
+	return true
+}
+
 func (h *Handler) matchesManagementSecret(candidate string) bool {
 	if candidate == "" || h.managementSecretFn == nil {
 		return false

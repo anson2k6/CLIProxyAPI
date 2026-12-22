@@ -65,6 +65,18 @@ type Handler struct {
 	siwcCommitMu            sync.Mutex
 	v8AuthUploadMu          sync.Mutex
 	pluginLoginSaveMu       sync.Mutex
+	externalAuthVerifier    func(c *gin.Context, bearer string) bool
+}
+
+// SetExternalAuthVerifier registers an optional alternative authenticator (such as
+// Clerk workspace admin JWT verification) for management API requests.
+func (h *Handler) SetExternalAuthVerifier(fn func(c *gin.Context, bearer string) bool) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.externalAuthVerifier = fn
+	h.mu.Unlock()
 }
 
 type configReloadSnapshot struct {
@@ -373,10 +385,16 @@ func (h *Handler) Middleware() gin.HandlerFunc {
 		}
 
 		snapshot := h.managementAuthSnapshot()
-		allowed, statusCode, errMsg := h.authenticateManagementKey(snapshot, clientIP, localClient, provided)
-		if !allowed {
-			c.AbortWithStatusJSON(statusCode, gin.H{"error": errMsg})
-			return
+		h.mu.Lock()
+		extVerifier := h.externalAuthVerifier
+		h.mu.Unlock()
+		extAllowed := provided != "" && extVerifier != nil && extVerifier(c, provided)
+		if !extAllowed {
+			allowed, statusCode, errMsg := h.authenticateManagementKey(snapshot, clientIP, localClient, provided)
+			if !allowed {
+				c.AbortWithStatusJSON(statusCode, gin.H{"error": errMsg})
+				return
+			}
 		}
 		if c.Request.Method != http.MethodOptions {
 			setHeader := func(id string) { c.Header(ServerIDHeader, id) }

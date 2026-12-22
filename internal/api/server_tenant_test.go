@@ -469,6 +469,14 @@ func TestTenantEndToEndFlow(t *testing.T) {
 		t.Fatalf("admin-email user expected 200 on /v8/tenant/admin/users, got %d body=%s", rec.Code, rec.Body.String())
 	}
 
+	// 15. Clerk admin JWT can also call /v8/management/* directly; regular member is rejected.
+	if rec := doReq(http.MethodGet, "/v8/management/server/server-id", "Bearer "+adminJWT, nil); rec.Code != http.StatusOK {
+		t.Fatalf("clerk admin expected 200 on /v8/management/server/server-id, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodGet, "/v8/management/server/server-id", "Bearer "+userJWT, nil); rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
+		t.Fatalf("clerk member expected 401/403 on /v8/management/server/server-id, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
 	// Verify Stop succeeds cleanly.
 	if errStop := srv.Stop(context.Background()); errStop != nil {
 		t.Fatalf("stop server: %v", errStop)
